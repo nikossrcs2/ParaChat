@@ -41,6 +41,10 @@ pub enum Command {
         passphrase: String,
     },
     ExportLink,
+    ListDevices,
+    UnlinkDevice {
+        device_id: String,
+    },
     Refresh,
     Receive,
     RotatePin {
@@ -121,9 +125,26 @@ pub enum Event {
     Busy(bool),
     Snapshot(Box<Snapshot>),
     Admin(Box<AdminView>),
+    /// A freshly generated device-link code + key, for display in the UI.
+    /// Deliberately not routed through the text log: these are secrets the
+    /// user must copy from a dedicated panel.
+    LinkGenerated {
+        code: String,
+        key: String,
+    },
+    /// Linked devices registered for this account, for the Identity panel.
+    Devices(Vec<DeviceView>),
     Locked,
     Info(String),
     Error(String),
+}
+
+#[derive(Clone)]
+pub struct DeviceView {
+    pub device_id: String,
+    pub mailbox: String,
+    pub created_at: u64,
+    pub this_device: bool,
 }
 
 #[derive(Clone)]
@@ -287,9 +308,11 @@ impl Worker {
     fn run(&mut self) {
         while let Ok(command) = self.commands.recv() {
             let _ = self.events.send(Event::Busy(true));
-            let result = self
-                .runtime
-                .block_on(handle(&mut self.client, &mut self.admin, command));
+            let result = {
+                let events = self.events.clone();
+                self.runtime
+                    .block_on(handle(&mut self.client, &mut self.admin, events, command))
+            };
             match result {
                 Ok(Some(note)) if !note.trim().is_empty() => {
                     let _ = self.events.send(Event::Info(note));
@@ -333,6 +356,7 @@ async fn refresh_capabilities(admin: &mut AdminSession, client: &Client) {
 async fn handle(
     slot: &mut Option<Client>,
     admin: &mut AdminSession,
+    events: Sender<Event>,
     command: Command,
 ) -> anyhow::Result<Option<String>> {
     match command {
@@ -440,11 +464,35 @@ async fn handle(
         Command::ExportLink => {
             let client = current(slot)?;
             let exported = app::export_device_link(client)?;
+            // Secrets go to the dedicated Identity panel, never the log.
+            let _ = events.send(Event::LinkGenerated {
+                code: exported.code,
+                key: exported.key,
+            });
+            Ok(Some(
+                "Generated a one-time device link code. It is shown in Identity → \
+                 Device link — copy the code and the key, then clear them from the screen."
+                    .into(),
+            ))
+        }
+        Command::ListDevices => {
+            let client = current(slot)?;
+            let devices = devices_view(client).await;
+            let _ = events.send(Event::Devices(devices));
+            Ok(None)
+        }
+        Command::UnlinkDevice { device_id } => {
+            let device_id: parachat_proto::DeviceId = device_id
+                .trim()
+                .parse()
+                .map_err(|err| anyhow::anyhow!("invalid device id: {err}"))?;
+            let client = current(slot)?;
+            app::unlink_device(client, &device_id).await?;
+            let devices = devices_view(client).await;
+            let _ = events.send(Event::Devices(devices));
             Ok(Some(format!(
-                "Device link code (paste this on the new device):\n{}\n\n\
-                 Link key (enter this on the new device too; treat both as secrets and \
-                 generate a fresh pair per device):\n{}",
-                exported.code, exported.key
+                "Device {device_id} revoked. Its credential and queued mail are gone; \
+                 other devices are unaffected."
             )))
         }
         Command::Refresh => {
@@ -760,6 +808,26 @@ fn to_admin_accounts(accounts: Vec<parachat_proto::AdminAccount>) -> Vec<AdminAc
             created_at: account.created_at,
         })
         .collect()
+}
+
+/// Linked-device registrations from the relay, tagged so the UI can mark
+/// (and refuse to unlink) the device this profile is running on.
+async fn devices_view(client: &Client) -> Vec<DeviceView> {
+    match app::list_devices(client).await {
+        Ok(devices) => devices
+            .into_iter()
+            .map(|device| DeviceView {
+                this_device: device.device_id == client.state.device_id,
+                device_id: device.device_id.to_hex(),
+                mailbox: device.mailbox.to_hex(),
+                created_at: device.created_at,
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not list linked devices");
+            Vec::new()
+        }
+    }
 }
 
 fn snapshot(client: &Client, tiers_enabled: bool) -> anyhow::Result<Snapshot> {

@@ -144,6 +144,14 @@ pub struct ParaChatApp {
     last_refresh: Instant,
     show_logs: bool,
     dark_mode: bool,
+
+    /// Freshly generated one-time link code/key, shown in the Identity
+    /// panel (not the log) until the user clears them or locks the profile.
+    link_code: Option<String>,
+    link_key: Option<String>,
+    /// Linked devices as last reported by the relay.
+    devices: Vec<worker::DeviceView>,
+    confirm_unlink_device: Option<String>,
 }
 
 impl ParaChatApp {
@@ -208,6 +216,10 @@ impl ParaChatApp {
             last_refresh: Instant::now(),
             show_logs: false,
             dark_mode,
+            link_code: None,
+            link_key: None,
+            devices: Vec::new(),
+            confirm_unlink_device: None,
         }
     }
 
@@ -327,7 +339,25 @@ impl ParaChatApp {
                     self.manage_group = None;
                     self.confirm_delete_contact = None;
                     self.confirm_leave_group = None;
+                    self.link_code = None;
+                    self.link_key = None;
+                    self.devices.clear();
+                    self.confirm_unlink_device = None;
                     self.verify_uid.clear();
+                }
+                Event::LinkGenerated { code, key } => {
+                    self.link_code = Some(code);
+                    self.link_key = Some(key);
+                    // Jump straight to Identity so the panel is in front of
+                    // the user the moment generation finishes.
+                    self.screen = Screen::Account;
+                    self.log(
+                        "Device link code generated — copy it and the key from \
+                         Identity → Device link, then clear them from the screen.",
+                    );
+                }
+                Event::Devices(devices) => {
+                    self.devices = devices;
                 }
                 Event::Info(text) => self.log(&text),
                 Event::Admin(view) => self.admin_view = Some(*view),
@@ -1601,6 +1631,154 @@ impl ParaChatApp {
         ui.add_space(6.0);
     }
 
+    /// Multi-device panel: generate a one-time link code/key (shown here,
+    /// with copy buttons — never buried in the activity log), and list or
+    /// revoke the devices registered for this account.
+    fn device_link_ui(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("Device link (multi-device)").strong());
+            ui.label(
+                RichText::new(
+                    "Generate a one-time PCL1 code + key for another device or profile of \
+                     this account. The new device gets its own mailbox, shares your verified \
+                     contacts, and can be revoked below. Generate a fresh pair per device.",
+                )
+                .small()
+                .color(dim(ui)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Generate link code"))
+                    .clicked()
+                {
+                    self.send(Command::ExportLink);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Refresh devices"))
+                    .clicked()
+                {
+                    self.send(Command::ListDevices);
+                }
+            });
+
+            if let (Some(code), Some(key)) = (self.link_code.clone(), self.link_key.clone()) {
+                ui.add_space(6.0);
+                ui.colored_label(
+                    warn(ui),
+                    "Treat the code and key below as secrets. Anyone with both can link \
+                     their device to this account. Clear them from this screen when done.",
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("1 · Link code").strong());
+                    if ui.small_button("copy code").clicked() {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                });
+                // Editable copy only: selection + Ctrl+C works, and the copy
+                // button always copies the stored original.
+                let mut shown = code.clone();
+                ui.add(
+                    TextEdit::multiline(&mut shown)
+                        .desired_width(ui.available_width())
+                        .desired_rows(5)
+                        .font(egui::FontId::monospace(13.0))
+                        .hint_text("PCL1-…"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("2 · Link key").strong());
+                    if ui.small_button("copy key").clicked() {
+                        ui.ctx().copy_text(key.clone());
+                    }
+                });
+                let mut shown_key = key.clone();
+                ui.add(
+                    TextEdit::singleline(&mut shown_key)
+                        .desired_width(ui.available_width())
+                        .font(egui::FontId::monospace(13.0))
+                        .hint_text("one-time link key"),
+                );
+                ui.add_space(4.0);
+                if ui.button("Done — clear code and key from screen").clicked() {
+                    self.link_code = None;
+                    self.link_key = None;
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "No link code generated yet. Press “Generate link code”, then paste \
+                         the code and enter the key on the new device under “Link another \
+                         device”.",
+                    )
+                    .small()
+                    .color(dim(ui)),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Linked devices").strong());
+            if self.devices.is_empty() {
+                ui.label(
+                    RichText::new("No device list loaded yet — press “Refresh devices”.")
+                        .small()
+                        .color(dim(ui)),
+                );
+            } else {
+                let devices = self.devices.clone();
+                for device in devices {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&device.device_id).monospace().small());
+                        if device.this_device {
+                            ui.colored_label(good(ui), "(this device)");
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "mailbox {} · registered {}",
+                                &device.mailbox[..8.min(device.mailbox.len())],
+                                if device.created_at == 0 {
+                                    "before device tracking".to_string()
+                                } else {
+                                    fmt_time(device.created_at)
+                                }
+                            ))
+                            .small()
+                            .color(dim(ui)),
+                        );
+                        if !device.this_device {
+                            let confirming = self.confirm_unlink_device.as_deref()
+                                == Some(device.device_id.as_str());
+                            if confirming {
+                                if ui
+                                    .button(RichText::new("Confirm revoke").color(bad(ui)))
+                                    .clicked()
+                                {
+                                    self.confirm_unlink_device = None;
+                                    self.send(Command::UnlinkDevice {
+                                        device_id: device.device_id.clone(),
+                                    });
+                                }
+                                if ui.small_button("keep").clicked() {
+                                    self.confirm_unlink_device = None;
+                                }
+                            } else if ui.small_button("revoke").clicked() {
+                                self.confirm_unlink_device = Some(device.device_id.clone());
+                            }
+                        }
+                    });
+                }
+                ui.label(
+                    RichText::new(
+                        "Revoking stops that device's relay credential immediately and drops \
+                         its queued mail. Other devices keep working.",
+                    )
+                    .small()
+                    .color(dim(ui)),
+                );
+            }
+        });
+    }
+
     fn account_ui(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         ui.heading("Identity");
         ui.label(
@@ -1636,23 +1814,6 @@ impl ParaChatApp {
                     if ui.small_button("copy").clicked() {
                         ui.ctx().copy_text(snapshot.master.clone());
                     }
-                });
-                ui.end_row();
-
-                ui.label("Device link");
-                ui.horizontal(|ui| {
-                    if ui.button("Generate link code").clicked() {
-                        self.send(Command::ExportLink);
-                    }
-                    ui.label(
-                        RichText::new(
-                            "Creates a one-time PCL1 code + key for another device or profile \
-                             of this account (shown in the log). The new device gets its own \
-                             mailbox and can be revoked anytime.",
-                        )
-                        .small()
-                        .color(dim(ui)),
-                    );
                 });
                 ui.end_row();
 
@@ -1711,6 +1872,8 @@ impl ParaChatApp {
                 });
                 ui.end_row();
             });
+
+        self.device_link_ui(ui);
 
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
