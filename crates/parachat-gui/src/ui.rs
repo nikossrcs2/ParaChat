@@ -55,6 +55,20 @@ fn admin_profile(profile: &str) -> bool {
     profile.eq_ignore_ascii_case("admin")
 }
 
+/// Insert a newline every `width` characters, for displaying long
+/// unbroken strings (link codes) in a bounded box. Display-only: callers
+/// copy the original string, not this chunked rendering.
+fn chunk_text(text: &str, width: usize) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / width.max(1));
+    for (index, ch) in text.chars().enumerate() {
+        if index > 0 && index % width == 0 {
+            out.push('\n');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn hovered_display_name(file: &egui::HoveredFile) -> String {
     display_file_name("", file.path.as_deref())
 }
@@ -839,10 +853,13 @@ impl ParaChatApp {
 
                         if self.multisession_mode {
                             ui.label("Device link code");
+                            // Single-line on purpose: a multiline field expands
+                            // to fit a pasted PCL1 code and pushes the rest of
+                            // the login form off-screen. This scrolls sideways.
                             ui.add(
-                                TextEdit::multiline(&mut self.multisession_uid)
+                                TextEdit::singleline(&mut self.multisession_uid)
                                     .desired_width(420.0)
-                                    .hint_text("PCL1-… code from an existing device"),
+                                    .hint_text("PCL1-… code from an existing device (paste)"),
                             );
                             ui.end_row();
 
@@ -1676,16 +1693,17 @@ impl ParaChatApp {
                         ui.ctx().copy_text(code.clone());
                     }
                 });
-                // Editable copy only: selection + Ctrl+C works, and the copy
-                // button always copies the stored original.
-                let mut shown = code.clone();
-                ui.add(
-                    TextEdit::multiline(&mut shown)
-                        .desired_width(ui.available_width())
-                        .desired_rows(5)
-                        .font(egui::FontId::monospace(13.0))
-                        .hint_text("PCL1-…"),
-                );
+                // Fixed-height display box: a multiline TextEdit would expand
+                // to fit the entire code, swallowing the rest of the page
+                // and the mouse wheel. The copy button above copies the
+                // stored original; line breaks here are display-only.
+                let display_code = chunk_text(&code, 48);
+                egui::ScrollArea::vertical()
+                    .max_height(84.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(display_code).monospace().small());
+                    });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("2 · Link key").strong());
                     if ui.small_button("copy key").clicked() {
