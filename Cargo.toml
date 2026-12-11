@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/parachat-proto",
+    "crates/parachat-crypto",
+    "crates/parachat-store",
+    "crates/parachat-server",
+    "crates/parachat-client",
+    "crates/parachat-gui",
+    "crates/parachat-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+rust-version = "1.81"
+
+[workspace.dependencies]
+parachat-proto = { path = "crates/parachat-proto" }
+parachat-crypto = { path = "crates/parachat-crypto" }
+parachat-store = { path = "crates/parachat-store" }
+parachat-server = { path = "crates/parachat-server" }
+parachat-client = { path = "crates/parachat-client" }
+
+anyhow = "1.0"
+argon2 = "0.5"
+axum = { version = "0.7", features = ["json", "http1", "tokio"] }
+blake3 = "1.5"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "serde"] }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+fs2 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+qrcode = "0.14"
+rand = "0.8"
+rand_core = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rpassword = "7"
+rqrr = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+sqlx = { version = "0.7", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tempfile = "3"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time", "io-util"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+vodozemac = "0.7"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,24 @@
+# ParaChat client profiles.
+# Profiles live under <data_dir>/profiles/<name>.pc and are encrypted with a
+# passphrase supplied via PARACHAT_PASSPHRASE or an interactive prompt.
+#
+# The desktop GUI and CLI default to the platform application-data directory:
+#   Windows: %LOCALAPPDATA%\ParaChat
+#   Linux:   $XDG_DATA_HOME/parachat or ~/.local/share/parachat
+#   macOS:   ~/Library/Application Support/ParaChat
+# Override with PARACHAT_DATA_DIR or --data-dir.
+
+data_dir = "%LOCALAPPDATA%/ParaChat"
+default_profile = "alice"
+
+[[profile]]
+name = "alice"
+# The public Main relay is the default. Replace this with your own relay URL
+# for a self-hosted deployment.
+server = "https://parachatrelay.tail1982df.ts.net"
+tier = "standard"
+
+[[profile]]
+name = "bob"
+server = "https://parachatrelay.tail1982df.ts.net"
+tier = "standard"

@@ -1,0 +1,35 @@
+# ParaChat Public Main relay — example configuration.
+# The relay is a zero-trust encrypted blob relay. It never holds keys or plaintext.
+
+listen = "0.0.0.0:8080"
+data_dir = "data"
+
+# Proof of work for registration and anonymous deposits (leading zero bits).
+pow_difficulty = 18
+pow_ttl_secs = 120
+
+max_bundle_bytes = 262144
+max_request_bytes = 2147483648
+log_client_ip = false
+# Enable only when a reverse proxy on loopback sets X-Real-IP.
+trust_proxy = false
+
+# Public relays may gate storage with Standard/Premium tiers.
+[limits]
+tiers_enabled = true
+
+[limits.standard]
+retention_secs = 604800          # 7 days
+max_upload_bytes = 52428800      # 50 MB
+quota_bytes = 2147483648         # 2 GB per mailbox
+
+[limits.premium]
+retention_secs = 0               # 0 = permanent (structural flag only)
+max_upload_bytes = 1073741824    # 1 GB
+quota_bytes = 53687091200        # 50 GB per mailbox
+
+[rate]
+deposit_per_min = 120
+fetch_per_min = 240
+bundle_per_min = 120
+register_per_hour = 20

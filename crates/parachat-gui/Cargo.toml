@@ -1,0 +1,22 @@
+[package]
+name = "parachat-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "parachat-gui"
+path = "src/main.rs"
+
+[dependencies]
+parachat-client.workspace = true
+parachat-proto.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+eframe.workspace = true
+qrcode.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

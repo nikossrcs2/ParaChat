@@ -1,0 +1,28 @@
+# Container configuration for the ParaChat relay.
+# The data directory is a mounted volume; keep `listen` on loopback unless the
+# container is placed on a private network behind the proxy.
+listen = "0.0.0.0:8080"
+data_dir = "/var/lib/parachat"
+
+pow_difficulty = 16
+pow_ttl_secs = 120
+
+max_bundle_bytes = 262144
+max_request_bytes = 2147483648
+log_client_ip = false
+trust_proxy = true
+
+# Self-hosted container: one uniform limit set, no Standard/Premium split.
+[limits]
+tiers_enabled = false
+
+[limits.standard]
+retention_secs = 0
+max_upload_bytes = 1073741824
+quota_bytes = 107374182400
+
+[rate]
+deposit_per_min = 120
+fetch_per_min = 240
+bundle_per_min = 120
+register_per_hour = 20

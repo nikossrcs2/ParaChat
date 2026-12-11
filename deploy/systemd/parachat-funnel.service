@@ -1,0 +1,16 @@
+[Unit]
+Description=ParaChat Tailscale Funnel (public HTTPS for the relay)
+Documentation=https://tailscale.com/kb/1223/funnel
+After=network-online.target parachat-server.service tailscaled.service
+Wants=network-online.target
+Requires=parachat-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/parachat-funnel
+# `tailscale funnel --bg` stores the serve config in tailscaled and returns.
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

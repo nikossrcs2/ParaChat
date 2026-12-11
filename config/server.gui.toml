@@ -1,0 +1,39 @@
+# Local self-hosted relay used by `parachat-gui --launch-server`.
+#
+# Normal users do not need this file: the GUI connects to the ParaChat public
+# relay unless `--server` points somewhere else. This configuration is only for
+# running your own relay on loopback.
+#
+# The relay is HTTP-only; terminate TLS at nginx/Caddy for any non-loopback use.
+
+listen = "127.0.0.1:8080"
+
+# Relay data lives next to the server. Defaults:
+#   data/parachat.db  - SQLite metadata (accounts, mailboxes, tiers, inbox index)
+#   data/blobs/       - opaque encrypted message blobs
+#   data/pow.key      - proof-of-work key
+data_dir = "data"
+
+# Local development keeps registration fast. Raise to 16+ for a public relay.
+pow_difficulty = 8
+pow_ttl_secs = 120
+
+max_bundle_bytes = 262144
+max_request_bytes = 2147483648
+log_client_ip = false
+trust_proxy = false
+
+# The GUI-launched relay is self-hosted: one uniform limit set, no Premium.
+[limits]
+tiers_enabled = false
+
+[limits.standard]
+retention_secs = 0
+max_upload_bytes = 1073741824
+quota_bytes = 107374182400
+
+[rate]
+deposit_per_min = 240
+fetch_per_min = 480
+bundle_per_min = 240
+register_per_hour = 100

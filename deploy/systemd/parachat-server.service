@@ -1,0 +1,34 @@
+[Unit]
+Description=ParaChat zero-trust relay
+Documentation=https://github.com/parachat/parachat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=parachat
+Group=parachat
+WorkingDirectory=/var/lib/parachat
+ExecStart=/usr/local/bin/parachat-server --config /etc/parachat/server.toml
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+# The relay only needs its data directory; everything else is read-only.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/parachat
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+# ParaChat self-hosted node — example configuration.
+# Bind to localhost and terminate TLS in nginx/Caddy. The relay is HTTP-only.
+
+listen = "127.0.0.1:8080"
+data_dir = "data"
+
+pow_difficulty = 14
+pow_ttl_secs = 120
+
+max_bundle_bytes = 262144
+max_request_bytes = 2147483648
+log_client_ip = false
+# Enable only when a reverse proxy on loopback sets X-Real-IP. Required so
+# per-client rate limits do not collapse into a single proxy address.
+trust_proxy = false
+
+# Self-hosted relays have one uniform limit set: no Standard/Premium split.
+# Tune these values to the capacity of your own server.
+[limits]
+tiers_enabled = false
+
+[limits.standard]
+retention_secs = 0               # 0 = permanent
+max_upload_bytes = 1073741824    # 1 GB
+quota_bytes = 107374182400       # 100 GB per mailbox
+
+[rate]
+deposit_per_min = 240
+fetch_per_min = 480
+bundle_per_min = 240
+register_per_hour = 50
+
+# The relay has no TLS listener. Terminate TLS at the reverse proxy and keep
+# `listen` bound to 127.0.0.1 as shown above.

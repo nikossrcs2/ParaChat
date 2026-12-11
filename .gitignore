@@ -1,0 +1,30 @@
+/target
+**/*.rs.bk
+data/
+profiles/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Local secrets and generated material: never publish.
+*.crt
+*.key
+*.pem
+*.p12
+*.pfx
+deploy/certs/
+deploy/acme/
+*.log
+*.pc
+
+# Local build/OS junk.
+*.exe
+*.pdb
+*.zip
+*.7z
+*.tar
+*.gz
