@@ -1,42 +1,44 @@
-# Mobile prototypes — NOT working clients
+# Mobile clients — real protocol via the shared Rust core
 
-The Android (`android/`) and iOS (`ios/`) code in this directory is an
-exploratory UI prototype only. It has **no working ParaChat client** behind
-the screens:
+The Android (`android/`) and iOS (`ios/`) apps are thin native UIs over
+`crates/parachat-mobile-ffi`, a JSON dispatch layer over the same
+`parachat-client` the desktop GUI/CLI use. There is one protocol
+implementation (vodozemac Olm/Megolm, sealed sender, bundle verification,
+encrypted local state, PIN policy with daily rotation and panic wipe) and
+the mobile apps call it through JNI (Android) / a C ABI (iOS):
 
-- There is no Olm/Megolm implementation, no sealed-sender handling, and no
-  real account creation, linking, sending, or receiving. The PIN gate is a
-  local harness only (minimum length, per-install salt, failed-attempt
-  limit, 48h panic wipe — semantics mirrored on Android and iOS; iOS still
-  hashes with salted SHA-256 rather than Argon2id). The Android build can
-  check relay reachability (`/v1/health`) from its status card; that is
-  the only network call wired up.
-- Do not enter real keys, recovery keys, or master secrets into these
-  builds. Neither mobile UI solicits key material any more.
+- Create a new identity, or link this device to an existing account with a
+  one-time PCL1 code + key (`parachat device export`, or the desktop GUI's
+  Identity → Device link)
+- PIN unlock with the exact desktop policy (rotation due → forced change;
+  48h missed → panic wipe; wrong-PIN attempt budget)
+- 1:1 and group send/receive with per-device fan-out and self-sync to your
+  other devices, contact add + SAS verify, group create/send, recovery-key
+  display/publish, device list/revoke
+- The actual ParaChat icon (black tile, white angular mark) on both platforms
+
+Not yet on mobile: file attachments (history shows file metadata from other
+devices, but there is no attach/download UI), background notifications
+(messages are fetched while a chat is open and on demand — no push), and
+multiple profiles (one `main` profile per install). iOS PIN hashing is the
+Rust Argon2id state encryption, same as desktop.
 
 Build status:
 
-- **Android:** builds. `mobile/android/gradlew assembleDebug` (JDK 17 +
-  Android SDK 34) produces `app/build/outputs/apk/debug/app-debug.apk`.
-  The Gradle wrapper is a real generated wrapper; the vendored
-  `gradle-*/` distributions and `jdk17/` in that directory are local
-  tooling only, git-ignored, and not needed by the wrapper.
-- **iOS:** source-only locally (no Xcode project is committed and iOS
-  cannot be built on Windows), but CI builds it: the **Build Apple**
-  workflow (`.github/workflows/build-apple.yml`) generates the Xcode
-  project with XcodeGen from `mobile/ios/project.yml` on a macOS runner
-  and packages an unsigned `.ipa`. The Swift sources are patched to match
-  the Android stub's behavior; signing/notarization for real distribution
-  still needs your own Apple developer identity.
-
-The supported ParaChat clients with real multi-device linking are the Rust
-desktop GUI and CLI in `crates/parachat-gui` and `crates/parachat-client`.
-Link another desktop/CLI profile as a device of the same account with a
-one-time `PCL1-…` code + link key (`parachat device export` /
-`parachat device import`, or "Link another device" in the GUI), and revoke
-it with `parachat device unlink <device-id>`.
-
-Building a real mobile client would mean porting the full protocol
-(vodozemac Olm/Megolm, sealed sender, bundle verification, local encrypted
-state, PIN policy) to Android/iOS. That is a separate project, not a UI
-layer on top of these stubs.
+- **Android:** CI (`.github/workflows/android-ci.yml`, ubuntu) cross-builds
+  the Rust core with cargo-ndk for `arm64-v8a` + `x86_64` into
+  `app/src/main/jniLibs`, then `./gradlew assembleDebug` (JDK 17 + SDK 34)
+  produces `app-debug.apk` (debug-signed, installable). Local builds need
+  an NDK: `cargo ndk -t arm64-v8a -t x86_64 -o app/src/main/jniLibs build
+  --release -p parachat-mobile-ffi` from the repo root, then the Gradle
+  build. The vendored `gradle-*/` distributions and `jdk17/` under
+  `android/` are local tooling only, git-ignored, and not needed by the
+  wrapper.
+- **iOS:** CI (the **Build Apple** workflow's iOS job, macOS runner) runs
+  `mobile/ios/build-rust.sh` (cargo staticlibs for device + simulator →
+  `ParaChatMobileFFI.xcframework`), generates the Xcode project with
+  XcodeGen from `mobile/ios/project.yml`, and packages an unsigned `.ipa`
+  — sign it with your own team/cert before a device will install it.
+  Local macOS builds: run `build-rust.sh`, then `xcodegen generate` in
+  `mobile/ios/`, then open the project in Xcode. iOS cannot be built on
+  Windows.

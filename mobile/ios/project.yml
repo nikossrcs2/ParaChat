@@ -24,11 +24,15 @@ targets:
     platform: iOS
     sources:
       - path: ParaChatMobile
+    dependencies:
+      # Built by ../build-rust.sh (cargo staticlibs -> xcframework).
+      - framework: rust/ParaChatMobileFFI.xcframework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.parachat.mobile
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: ParaChat
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES

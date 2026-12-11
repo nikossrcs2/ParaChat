@@ -1,106 +1,686 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
-    @State private var isAuthenticated = false
-    @State private var isMultiSessionMode = false
-    @State private var pinInput = ""
-    @State private var errorMessage = ""
-    @State private var isWiped = false
+    @EnvironmentObject var model: MobileModel
 
     var body: some View {
-        NavigationView {
-            VStack {
-                if isWiped {
-                    VStack(spacing: 16) {
-                        Text("Panic Wipe Triggered")
-                            .font(.title)
-                            .foregroundColor(.red)
-                        Text("Daily rotation grace period expired. Local profile data has been securely wiped.")
-                            .multilineTextAlignment(.center)
-                        Button("Restart Setup") {
-                            isWiped = false
+        Group {
+            switch model.phase {
+            case .gate:
+                PinGateView(title: "Unlock ParaChat", button: "Unlock") { pin in
+                    Task { await model.open(pin: pin) }
+                }
+            case .create:
+                CreateLinkView(linking: false) { linking in
+                    model.phase = linking ? .link : .create
+                }
+            case .link:
+                CreateLinkView(linking: true) { linking in
+                    model.phase = linking ? .link : .create
+                }
+            case .createdInfo:
+                CreatedInfoView()
+            case .rotate:
+                PinGateView(
+                    title: "PIN rotation required",
+                    subtitle: "Your daily PIN rotation is due. Choose a new PIN to continue.",
+                    button: "Set new PIN"
+                ) { pin in
+                    Task { await model.rotatePin(newPin: pin) }
+                }
+            case .main:
+                MainView()
+            }
+        }
+        .animation(.default, value: model.phase == .main)
+    }
+}
+
+// MARK: - Shared bits
+
+func chunkText(_ text: String, width: Int) -> String {
+    var out = ""
+    var count = 0
+    for ch in text {
+        if count > 0 && count % width == 0 { out.append("\n") }
+        out.append(ch)
+        count += 1
+    }
+    return out
+}
+
+struct AppMark: View {
+    var size: CGFloat = 72
+    var body: some View {
+        Image("AppIcon")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
+            .accessibilityLabel("ParaChat")
+    }
+}
+
+struct SecretBox: View {
+    let label: String
+    let value: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(label).font(.headline)
+                Spacer()
+                Button("copy") { UIPasteboard.general.string = value }
+            }
+            ScrollView(.vertical) {
+                Text(chunkText(value, width: 48))
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(height: 84)
+            .background(Color(.secondarySystemBackground))
+            .cornerRadius(8)
+        }
+    }
+}
+
+func fmtTime(_ unixSecs: UInt64) -> String {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "dd MMM HH:mm"
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(unixSecs)))
+}
+
+struct ErrorBanner: View {
+    let text: String?
+    var body: some View {
+        if let text {
+            Text("Error: \(text)")
+                .font(.footnote)
+                .foregroundColor(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+// MARK: - Gate / rotate
+
+struct PinGateView: View {
+    @EnvironmentObject var model: MobileModel
+    let title: String
+    var subtitle: String? = nil
+    let button: String
+    let onSubmit: (String) -> Void
+
+    @State private var pin = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                AppMark()
+                Text(title).font(.title2).bold()
+                if let subtitle {
+                    Text(subtitle).multilineTextAlignment(.center)
+                }
+                SecureField("PIN", text: $pin)
+                    .textFieldStyle(.roundedBorder)
+                ErrorBanner(text: model.error)
+                Button {
+                    onSubmit(pin)
+                    pin = ""
+                } label: {
+                    Text(model.busy ? "Working…" : button)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy || pin.count < MobileModel.minPinLength)
+                if !pin.isEmpty && pin.count < MobileModel.minPinLength {
+                    Text("PIN must be at least \(MobileModel.minPinLength) characters.")
+                        .font(.footnote)
+                }
+            }
+            .padding(24)
+        }
+    }
+}
+
+// MARK: - Create / link
+
+struct CreateLinkView: View {
+    @EnvironmentObject var model: MobileModel
+    let linking: Bool
+    let onSwitchMode: (Bool) -> Void
+
+    @State private var server = MobileModel.defaultServer
+    @State private var code = ""
+    @State private var key = ""
+    @State private var pin = ""
+    @State private var confirm = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                AppMark()
+                Text("ParaChat").font(.largeTitle).bold()
+                Picker("Mode", selection: Binding(
+                    get: { linking },
+                    set: { onSwitchMode($0) }
+                )) {
+                    Text("Create identity").tag(false)
+                    Text("Link a device").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                if linking {
+                    Text("Join an existing account with a one-time PCL1 link code + key generated on another device (desktop GUI Identity → Device link, or `parachat device export`).")
+                        .font(.body)
+                    TextField("Link code (PCL1-…)", text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                    TextField("Link key (64 hex)", text: $key)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                TextField("Relay URL", text: $server)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                SecureField(linking ? "New PIN for this device" : "Passphrase / PIN", text: $pin)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Repeat PIN", text: $confirm)
+                    .textFieldStyle(.roundedBorder)
+                ErrorBanner(text: model.error)
+                if pin != confirm && !confirm.isEmpty {
+                    Text("PINs do not match.").font(.footnote)
+                }
+                let ready = !model.busy && pin.count >= MobileModel.minPinLength && pin == confirm
+                    && !server.isEmpty && (!linking || (!code.isEmpty && !key.isEmpty))
+                Button {
+                    Task {
+                        if linking {
+                            await model.link(server: server.trimmingCharacters(in: .whitespaces),
+                                             code: code.trimmingCharacters(in: .whitespaces),
+                                             key: key.trimmingCharacters(in: .whitespaces),
+                                             pin: pin)
+                        } else {
+                            await model.create(server: server.trimmingCharacters(in: .whitespaces), pin: pin)
                         }
                     }
-                    .padding()
-                } else if isMultiSessionMode {
-                    // No key-entry fields by design: this prototype must not
-                    // solicit master secrets it cannot use. Real linking is
-                    // a PCL1 code imported in the desktop GUI or CLI.
-                    VStack(spacing: 16) {
-                        Text("Multi-Session Device Login")
-                            .font(.title)
-                        Text("Mobile device linking is not implemented in this prototype.\n\nUse the desktop GUI (Identity → Device link) or the CLI (`parachat device export`) to link a device, then import the PCL1 code on the new desktop/CLI profile.")
-                            .font(.body)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
+                } label: {
+                    Text(model.busy ? "Working…" : (linking ? "Link this device" : "Create identity"))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!ready)
+            }
+            .padding(24)
+        }
+    }
+}
 
-                        Button("Back to PIN Unlock") {
-                            isMultiSessionMode = false
-                        }
-                    }
-                    .padding()
-                } else if !isAuthenticated {
-                    VStack(spacing: 16) {
-                        Text("ParaChat Security Gate")
-                            .font(.title)
-                        Text("Enter your daily-rotated local PIN")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+// MARK: - Created info
 
-                        SecureField("PIN", text: $pinInput)
-                            .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .frame(width: 200)
+struct CreatedInfoView: View {
+    @EnvironmentObject var model: MobileModel
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                AppMark()
+                Text("Save your identity offline").font(.title2).bold()
+                Text("These two values are the only way back into this account if the local profile is wiped. Without both, a wiped profile cannot be restored.")
+                if let account = model.account {
+                    SecretBox(label: "UID", value: account.account)
+                    SecretBox(label: "Recovery key", value: account.recoveryKey)
+                    Text("The recovery key is also shown later under Identity.")
+                        .font(.footnote)
+                }
+                Button("I've saved them — enter ParaChat") {
+                    model.finishCreatedInfo()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+        }
+    }
+}
 
-                        if !errorMessage.isEmpty {
-                            Text(errorMessage)
-                                .foregroundColor(.red)
-                        }
+// MARK: - Main
 
-                        Button("Unlock Profile") {
-                            if pinInput.count < ParaChatCrypto.minPinLength {
-                                errorMessage = "PIN must be at least \(ParaChatCrypto.minPinLength) characters."
-                                return
-                            }
-                            switch ParaChatCrypto.enforcePinPolicyAndGraceWindow(pin: pinInput) {
-                            case .unlocked:
-                                errorMessage = ""
-                                pinInput = ""
-                                isAuthenticated = true
-                            case .wrongPin:
-                                errorMessage = "Incorrect PIN."
-                            case .wiped:
-                                isWiped = true
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
+struct MainView: View {
+    @EnvironmentObject var model: MobileModel
+    var body: some View {
+        TabView(selection: $model.tab) {
+            ChatsTab()
+                .tabItem { Label("Chats", systemImage: "message") }
+                .tag(MainTab.chats)
+            ContactsView()
+                .tabItem { Label("Contacts", systemImage: "person.2") }
+                .tag(MainTab.contacts)
+            GroupsView()
+                .tabItem { Label("Groups", systemImage: "person.3") }
+                .tag(MainTab.groups)
+            IdentityView()
+                .tabItem { Label("Identity", systemImage: "identification") }
+                .tag(MainTab.identity)
+        }
+    }
+}
 
-                        Button("About device linking") {
-                            isMultiSessionMode = true
-                        }
-                        .font(.caption)
-                    }
-                    .padding()
-                } else {
-                    VStack(spacing: 16) {
-                        Text("ParaChat Secure iOS")
-                            .font(.title)
-                        Text("Prototype UI only. The desktop GUI and CLI are the real ParaChat clients; this build cannot send or receive messages.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-
-                        GroupBox(label: Text("Active Relay")) {
-                            Text("Public Relay (Tailscale)")
-                                .font(.headline)
-                            Text("Status: Prototype UI only — not connected to any relay")
-                                .font(.caption)
-                                .foregroundColor(.green)
-                        }
+struct ChatsTab: View {
+    @EnvironmentObject var model: MobileModel
+    var body: some View {
+        NavigationStack {
+            Group {
+                if model.contacts.isEmpty && model.groups.isEmpty {
+                    Text("No conversations yet. Add and verify a contact, then chat.")
                         .padding()
+                } else {
+                    List {
+                        if !model.contacts.isEmpty {
+                            Section("DIRECT") {
+                                ForEach(model.contacts) { contact in
+                                    NavigationLink(value: ChatTarget.direct(account: contact.account)) {
+                                        VStack(alignment: .leading) {
+                                            Text(contact.label).font(.headline)
+                                            Text(contact.verified ? "verified" : "UNVERIFIED — tap to verify")
+                                                .font(.footnote)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !model.groups.isEmpty {
+                            Section("GROUPS") {
+                                ForEach(model.groups) { group in
+                                    NavigationLink(value: ChatTarget.group(id: group.groupId, name: group.name)) {
+                                        VStack(alignment: .leading) {
+                                            Text("# \(group.name)").font(.headline)
+                                            Text("group").font(.footnote)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .padding()
                 }
             }
             .navigationTitle("ParaChat")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Check messages") {
+                        Task { await model.recvAndRefresh() }
+                    }
+                    .disabled(model.busy)
+                }
+            }
+            .navigationDestination(for: ChatTarget.self) { target in
+                ChatView(target: target)
+            }
+        }
+    }
+}
+
+struct ChatView: View {
+    @EnvironmentObject var model: MobileModel
+    let target: ChatTarget
+    @State private var composer = ""
+
+    private var title: String {
+        switch target {
+        case .direct(let account): return String(account.prefix(8)) + "…"
+        case .group(_, let name): return "# \(name)"
+        }
+    }
+
+    private var visible: [HistoryInfo] {
+        guard let me = model.account?.account else { return [] }
+        let filtered = model.history.filter { entry in
+            switch target {
+            case .direct(let account):
+                return entry.group == nil &&
+                    ((entry.from == account && entry.to == me) ||
+                     (entry.from == me && entry.to == account))
+            case .group(let id, _):
+                return entry.group == id
+            }
+        }
+        return filtered.sorted { ($0.sentAt, $0.at) < ($1.sentAt, $1.at) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ErrorBanner(text: model.error).padding(.horizontal)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if visible.isEmpty {
+                            Text("No messages yet.").padding()
+                        }
+                        ForEach(Array(visible.enumerated()), id: \.offset) { index, entry in
+                            HStack {
+                                if entry.outgoing { Spacer(minLength: 40) }
+                                VStack(alignment: entry.outgoing ? .trailing : .leading, spacing: 2) {
+                                    if !entry.outgoing, case .group = target {
+                                        Text(String(entry.from.prefix(8))).font(.caption2)
+                                    }
+                                    Text(entry.text)
+                                    if let fileName = entry.fileName {
+                                        Text("[file] \(fileName) (\(entry.fileSize ?? 0) bytes)")
+                                            .font(.footnote)
+                                    }
+                                    Text(fmtTime(entry.sentAt)).font(.caption2).foregroundColor(.secondary)
+                                }
+                                .padding(10)
+                                .background(entry.outgoing ? Color.blue.opacity(0.18) : Color.gray.opacity(0.15))
+                                .cornerRadius(12)
+                                if !entry.outgoing { Spacer(minLength: 40) }
+                            }
+                            .id(index)
+                        }
+                    }
+                    .padding()
+                }
+                .onChange(of: visible.count) { _ in
+                    if let last = visible.indices.last {
+                        withAnimation { proxy.scrollTo(last, anchor: .bottom) }
+                    }
+                }
+            }
+            HStack {
+                TextField("Message", text: $composer)
+                    .textFieldStyle(.roundedBorder)
+                Button("Send") {
+                    let text = composer
+                    composer = ""
+                    Task {
+                        switch target {
+                        case .direct(let account):
+                            await model.sendText(to: account, text: text)
+                        case .group(_, let name):
+                            await model.sendGroup(name: name, text: text)
+                        }
+                    }
+                }
+                .disabled(model.busy || composer.isEmpty)
+            }
+            .padding()
+        }
+        .navigationTitle(title)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Refresh") { Task { await model.recvAndRefresh() } }
+                    .disabled(model.busy)
+            }
+        }
+        .task {
+            await model.recvAndRefresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                if Task.isCancelled { break }
+                await model.recvAndRefresh()
+            }
+        }
+    }
+}
+
+struct ContactsView: View {
+    @EnvironmentObject var model: MobileModel
+    @State private var uid = ""
+    @State private var alias = ""
+    @State private var verifyCodes: [String: String] = [:]
+    @State private var confirmDelete: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                ErrorBanner(text: model.error)
+                HStack {
+                    TextField("Contact UID (32 hex)", text: $uid)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField("Alias (optional)", text: $alias)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Add") {
+                        let u = uid.trimmingCharacters(in: .whitespaces)
+                        let a = alias.trimmingCharacters(in: .whitespaces)
+                        uid = ""
+                        alias = ""
+                        Task { await model.addContact(uid: u, alias: a) }
+                    }
+                    .disabled(model.busy || uid.isEmpty)
+                }
+                if model.contacts.isEmpty {
+                    Text("No contacts yet.")
+                    Spacer()
+                } else {
+                    List(model.contacts) { contact in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(contact.label)  " + (contact.verified ? "VERIFIED" : "UNVERIFIED"))
+                                .font(.headline)
+                            Text(contact.account).font(.footnote).textSelection(.enabled)
+                            Text("SAS: \(contact.sas)").font(.footnote)
+                            Text("\(contact.devices) device(s)").font(.footnote)
+                            if !contact.verified {
+                                HStack {
+                                    TextField("SAS from them", text: binding(for: contact.account))
+                                        .textFieldStyle(.roundedBorder)
+                                    Button("Verify") {
+                                        Task {
+                                            await model.verifyContact(
+                                                uid: contact.account,
+                                                code: verifyCodes[contact.account] ?? ""
+                                            )
+                                        }
+                                    }
+                                    .disabled(model.busy || (verifyCodes[contact.account] ?? "").isEmpty)
+                                }
+                            }
+                            if confirmDelete == contact.account {
+                                HStack {
+                                    Button("Confirm delete", role: .destructive) {
+                                        confirmDelete = nil
+                                        Task { await model.deleteContact(uid: contact.account) }
+                                    }
+                                    Button("Keep") { confirmDelete = nil }
+                                }
+                            } else {
+                                Button("Delete contact", role: .destructive) {
+                                    confirmDelete = contact.account
+                                }
+                                .font(.footnote)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .padding()
+            .navigationTitle("Contacts")
+        }
+    }
+
+    private func binding(for account: String) -> Binding<String> {
+        Binding(
+            get: { verifyCodes[account] ?? "" },
+            set: { verifyCodes[account] = $0 }
+        )
+    }
+}
+
+struct GroupsView: View {
+    @EnvironmentObject var model: MobileModel
+    @State private var name = ""
+    @State private var members = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                ErrorBanner(text: model.error)
+                TextField("Group name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Member UIDs (comma separated)", text: $members)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Create group") {
+                    let groupName = name.trimmingCharacters(in: .whitespaces)
+                    let memberList = members
+                        .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == " " || $0 == "\n" })
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    name = ""
+                    members = ""
+                    Task { await model.createGroup(name: groupName, members: memberList) }
+                }
+                .disabled(model.busy || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if model.groups.isEmpty {
+                    Text("No groups yet.")
+                    Spacer()
+                } else {
+                    List(model.groups) { group in
+                        NavigationLink(value: ChatTarget.group(id: group.groupId, name: group.name)) {
+                            VStack(alignment: .leading) {
+                                Text("# \(group.name)").font(.headline)
+                                Text("\(group.members.count) member(s)" + (group.isCreator ? " · you are the creator" : ""))
+                                    .font(.footnote)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding()
+            .navigationTitle("Groups")
+            .navigationDestination(for: ChatTarget.self) { target in
+                ChatView(target: target)
+            }
+        }
+    }
+}
+
+struct IdentityView: View {
+    @EnvironmentObject var model: MobileModel
+    @State private var linkCode: String?
+    @State private var linkKey: String?
+    @State private var devices: [DeviceInfo] = []
+    @State private var confirmUnlink: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ErrorBanner(text: model.error)
+                    if let account = model.account {
+                        infoRow("Profile", account.profile)
+                        infoRow("UID", account.account, copyable: true)
+                        infoRow("Device", account.deviceId, copyable: true)
+                        infoRow("Mailbox", account.mailbox, copyable: true)
+                        infoRow("Relay", account.server)
+                        infoRow("Tier", account.tier)
+                        SecretBox(label: "Recovery key", value: account.recoveryKey)
+                        Text(account.recoveryPublishedAt == 0
+                             ? "Recovery backup: not published"
+                             : "Recovery backup: published \(fmtTime(account.recoveryPublishedAt))")
+                            .font(.footnote)
+                        Button("Publish recovery backup") {
+                            Task { await model.publishRecovery() }
+                        }
+                        .disabled(model.busy)
+                    }
+                    Divider()
+                    Text("Device link (multi-device)").font(.headline)
+                    Text("Generate a one-time PCL1 code + key for another device/profile of this account.")
+                        .font(.footnote)
+                    HStack {
+                        Button("Generate link code") {
+                            Task {
+                                if let pair = await model.exportLink() {
+                                    linkCode = pair.code
+                                    linkKey = pair.key
+                                }
+                            }
+                        }
+                        .disabled(model.busy)
+                        Button("Refresh devices") {
+                            Task {
+                                if let list = await model.listDevices() { devices = list }
+                            }
+                        }
+                        .disabled(model.busy)
+                    }
+                    if let linkCode, let linkKey {
+                        Text("Treat both as secrets. Anyone with both can link their device to this account.")
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                        SecretBox(label: "1 · Link code", value: linkCode)
+                        SecretBox(label: "2 · Link key", value: linkKey)
+                        Button("Done — clear code and key from screen") {
+                            self.linkCode = nil
+                            self.linkKey = nil
+                        }
+                    }
+                    Text("Linked devices").font(.headline)
+                    if devices.isEmpty {
+                        Text("Press “Refresh devices” to load the list.").font(.footnote)
+                    } else {
+                        ForEach(devices) { device in
+                            HStack(alignment: .firstTextBaseline) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(device.deviceId + (device.thisDevice ? "  (this device)" : ""))
+                                        .font(.footnote)
+                                    Text("mailbox \(String(device.mailbox.prefix(8)))… · registered " +
+                                         (device.createdAt == 0 ? "before device tracking" : fmtTime(device.createdAt)))
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if !device.thisDevice {
+                                    if confirmUnlink == device.deviceId {
+                                        Button("Confirm revoke", role: .destructive) {
+                                            confirmUnlink = nil
+                                            Task {
+                                                if let list = await model.unlinkDevice(deviceId: device.deviceId) {
+                                                    devices = list
+                                                }
+                                            }
+                                        }
+                                        Button("Keep") { confirmUnlink = nil }
+                                    } else {
+                                        Button("revoke", role: .destructive) {
+                                            confirmUnlink = device.deviceId
+                                        }
+                                        .font(.footnote)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Lock profile", role: .destructive) {
+                        Task { await model.lock() }
+                    }
+                    .disabled(model.busy)
+                }
+                .padding()
+            }
+            .navigationTitle("Identity")
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String, copyable: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("\(label):").font(.subheadline).bold()
+            Text(value).font(.footnote).textSelection(.enabled)
+            Spacer()
+            if copyable {
+                Button("copy") { UIPasteboard.general.string = value }
+                    .font(.footnote)
+            }
         }
     }
 }

@@ -1,0 +1,87 @@
+name: Android CI
+
+# Builds the Rust FFI core for Android (arm64-v8a + x86_64) and the app APK.
+# The Kotlin UI is a thin shell over crates/parachat-mobile-ffi (JNI).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'mobile/android/**'
+      - '.github/workflows/android-ci.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'mobile/android/**'
+      - '.github/workflows/android-ci.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "26.3.11579264"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264'
+
+      - name: Expose NDK to cargo-ndk
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache cargo-ndk
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-4.1.2-${{ runner.os }}
+
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust core for Android
+        run: >
+          cargo ndk -t arm64-v8a -t x86_64
+          -o mobile/android/app/src/main/jniLibs
+          build --release -p parachat-mobile-ffi
+
+      - name: Build debug APK
+        working-directory: mobile/android
+        run: ./gradlew assembleDebug lintDebug --console=plain
+
+      - name: Build release APK (unsigned)
+        working-directory: mobile/android
+        run: ./gradlew assembleRelease --console=plain
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParaChat-Android
+          path: |
+            mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk

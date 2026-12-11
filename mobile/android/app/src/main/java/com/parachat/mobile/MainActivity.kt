@@ -3,30 +3,48 @@ package com.parachat.mobile
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import com.parachat.mobile.crypto.ParaChatCrypto
-import com.parachat.mobile.data.ParaChatApiClient
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val DEFAULT_SERVER = "https://parachatrelay.tail1982df.ts.net"
+private const val PROFILE = "main"
+private const val MIN_PIN = 8
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     ParaChatAppRoot()
                 }
             }
@@ -34,133 +52,772 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class Phase { Gate, Create, Link, CreatedInfo, Rotate, Main }
+private enum class MainTab { Chats, Contacts, Groups, Identity }
+
+private sealed interface ChatTarget {
+    data class Direct(val account: String) : ChatTarget
+    data class GroupChat(val id: String, val name: String) : ChatTarget
+}
+
 @Composable
 fun ParaChatAppRoot() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var isAuthenticated by remember { mutableStateOf(false) }
-    var isMultiSessionMode by remember { mutableStateOf(false) }
-    var pinInput by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf("") }
-    var isWiped by remember { mutableStateOf(false) }
-    var relayStatus by remember { mutableStateOf("") }
-
-    val apiClient = remember { ParaChatApiClient() }
-
-    if (isWiped) {
+    val context = LocalContext.current
+    val coreResult = remember { runCatching { MobileCore(context.applicationContext) } }
+    val core = coreResult.getOrNull()
+    if (core == null) {
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Panic Wipe Triggered", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.error)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("Daily rotation grace period expired. Local profile data has been securely wiped.", style = MaterialTheme.typography.bodyMedium)
-                Spacer(modifier = Modifier.height(16.dp))
-                Button(onClick = { isWiped = false }) {
-                    Text("Restart Setup")
-                }
-            }
+            Text(
+                "ParaChat failed to load its encrypted native core.\n\n${coreResult.exceptionOrNull()?.message}\n\n" +
+                    "This build may lack the native library for this device architecture.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error
+            )
         }
         return
     }
 
-    if (isMultiSessionMode) {
-        // No key-entry fields here by design: this prototype must not solicit
-        // master secrets it cannot use. Real linking is a PCL1 code imported
-        // in the desktop GUI or CLI; mobile import is not implemented.
-        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Multi-Session Device Login", style = MaterialTheme.typography.headlineMedium)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    "Mobile device linking is not implemented in this prototype.\n\n" +
-                        "To link another device, use the desktop GUI (Identity →\n" +
-                        "Device link) or the CLI (`parachat device export`), then\n" +
-                        "import the PCL1 code on the new desktop/CLI profile.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-                TextButton(onClick = { isMultiSessionMode = false }) {
-                    Text("Back to PIN Unlock")
-                }
-            }
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var account by remember { mutableStateOf<AccountInfo?>(null) }
+    var contacts by remember { mutableStateOf<List<ContactInfo>>(emptyList()) }
+    var groups by remember { mutableStateOf<List<GroupInfo>>(emptyList()) }
+    var history by remember { mutableStateOf<List<HistoryInfo>>(emptyList()) }
+    var tab by remember { mutableStateOf(MainTab.Chats) }
+    var chatTarget by remember { mutableStateOf<ChatTarget?>(null) }
+    var phase by remember {
+        mutableStateOf(
+            if (File(context.filesDir, "profiles/$PROFILE.pc").exists()) Phase.Gate else Phase.Create
+        )
+    }
+    var serverUrl by remember { mutableStateOf(DEFAULT_SERVER) }
+
+    suspend fun <T> runBusy(block: suspend () -> T): T? {
+        busy = true
+        error = null
+        return try {
+            withContext(Dispatchers.IO) { block() }
+        } catch (e: MobileException) {
+            error = e.message
+            null
+        } catch (e: Exception) {
+            error = e.message ?: e.javaClass.simpleName
+            null
+        } finally {
+            busy = false
         }
-        return
     }
 
-    if (!isAuthenticated) {
-        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("ParaChat Security Gate", style = MaterialTheme.typography.headlineMedium)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("Enter your daily-rotated local PIN", style = MaterialTheme.typography.bodyMedium)
-                Spacer(modifier = Modifier.height(16.dp))
-                OutlinedTextField(
-                    value = pinInput,
-                    onValueChange = { pinInput = it },
-                    label = { Text("PIN (first entry sets it)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
-                )
-                if (errorMsg.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(errorMsg, color = MaterialTheme.colorScheme.error)
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-                Button(onClick = {
-                    if (pinInput.length < ParaChatCrypto.MIN_PIN_LENGTH) {
-                        errorMsg = "PIN must be at least ${ParaChatCrypto.MIN_PIN_LENGTH} characters."
-                        return@Button
+    fun launchBusy(block: suspend () -> Unit) {
+        scope.launch { runBusy(block) }
+    }
+
+    fun loadLists() {
+        contacts = core.callArray("list_contacts").mapObjects { it.toContactInfo() }
+        groups = core.callArray("list_groups").mapObjects { it.toGroupInfo() }
+        history = core.callArray("history").mapObjects { it.toHistoryInfo() }
+    }
+
+    suspend fun refreshLists() {
+        runBusy { loadLists() }
+    }
+
+    fun enterMain(info: AccountInfo) {
+        account = info
+        phase = if (info.pinRotationDue) Phase.Rotate else Phase.Main
+        scope.launch { refreshLists() }
+    }
+
+    fun copy(text: String) = clipboard.setText(AnnotatedString(text))
+
+    when (phase) {
+        Phase.Gate -> PinGateScreen(
+            title = "Unlock ParaChat",
+            busy = busy,
+            error = error,
+            onUnlock = { pin ->
+                scope.launch {
+                    val info = runBusy {
+                        core.callObject(
+                            "open",
+                            JSONObject()
+                                .put("profile", PROFILE)
+                                .put("data_dir", core.dataDir)
+                                .put("server", serverUrl)
+                                .put("pin", pin)
+                        ).toAccountInfo()
                     }
-                    when (ParaChatCrypto.enforcePinPolicyAndGraceWindow(context, pinInput)) {
-                        ParaChatCrypto.PinResult.Unlocked -> {
-                            errorMsg = ""
-                            pinInput = ""
-                            isAuthenticated = true
+                    if (info != null) enterMain(info)
+                }
+            }
+        )
+
+        Phase.Create, Phase.Link -> CreateOrLinkScreen(
+            linking = phase == Phase.Link,
+            busy = busy,
+            error = error,
+            initialServer = serverUrl,
+            onSwitchMode = { linking -> phase = if (linking) Phase.Link else Phase.Create },
+            onSubmit = { server, code, key, pin ->
+                scope.launch {
+                    serverUrl = server
+                    val info = runBusy {
+                        if (phase == Phase.Link) {
+                            core.callObject(
+                                "import_link",
+                                JSONObject()
+                                    .put("profile", PROFILE)
+                                    .put("data_dir", core.dataDir)
+                                    .put("server", server)
+                                    .put("code", code)
+                                    .put("key", key)
+                                    .put("pin", pin)
+                            ).toAccountInfo()
+                        } else {
+                            core.callObject(
+                                "init",
+                                JSONObject()
+                                    .put("profile", PROFILE)
+                                    .put("data_dir", core.dataDir)
+                                    .put("server", server)
+                                    .put("pin", pin)
+                            ).toAccountInfo()
                         }
-                        ParaChatCrypto.PinResult.WrongPin ->
-                            errorMsg = "Incorrect PIN."
-                        ParaChatCrypto.PinResult.Wiped -> isWiped = true
                     }
-                }) {
-                    Text("Unlock Profile")
+                    if (info != null) {
+                        account = info
+                        phase = Phase.CreatedInfo
+                    }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                TextButton(onClick = { isMultiSessionMode = true }) {
-                    Text("About device linking")
+            }
+        )
+
+        Phase.CreatedInfo -> {
+            val info = account
+            Column(
+                modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                AppIcon(72)
+                Spacer(Modifier.height(16.dp))
+                Text("Save your identity offline", style = MaterialTheme.typography.headlineSmall)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "These two values are the only way back into this account if the local " +
+                        "profile is wiped. Without both, a wiped profile cannot be restored.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(16.dp))
+                SecretBox("UID", info?.account ?: "", onCopy = { copy(info?.account ?: "") })
+                Spacer(Modifier.height(8.dp))
+                SecretBox("Recovery key", info?.recoveryKey ?: "", onCopy = { copy(info?.recoveryKey ?: "") })
+                Spacer(Modifier.height(16.dp))
+                Text("The recovery key is also shown later under Identity.", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(16.dp))
+                Button(enabled = !busy, onClick = { phase = Phase.Main; scope.launch { refreshLists() } }) {
+                    Text("I've saved them — enter ParaChat")
                 }
             }
         }
-    } else {
-        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("ParaChat Secure Mobile", style = MaterialTheme.typography.headlineMedium)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("Prototype UI only. The desktop GUI and CLI are the real ParaChat clients; this build cannot send or receive messages.", style = MaterialTheme.typography.bodyMedium)
-                Spacer(modifier = Modifier.height(24.dp))
-                val scope = rememberCoroutineScope()
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("Active Relay: Public Relay (Tailscale)", style = MaterialTheme.typography.titleMedium)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("Status: Prototype UI only — not connected to any relay", style = MaterialTheme.typography.bodySmall)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Button(onClick = {
-                            relayStatus = "Checking…"
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching { apiClient.health() }
+
+        Phase.Rotate -> PinGateScreen(
+            title = "PIN rotation required",
+            subtitle = "Your daily PIN rotation is due. Choose a new PIN to continue.",
+            busy = busy,
+            error = error,
+            onUnlock = { newPin ->
+                scope.launch {
+                    val info = runBusy {
+                        core.callObject("rotate_pin", JSONObject().put("new_pin", newPin)).toAccountInfo()
+                    }
+                    if (info != null) enterMain(info)
+                }
+            }
+        )
+
+        Phase.Main -> {
+            val me = account
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AppIcon(28)
+                        Spacer(Modifier.width(8.dp))
+                        Text("ParaChat", style = MaterialTheme.typography.titleLarge)
+                    }
+                    TextButton(enabled = !busy, onClick = {
+                        scope.launch {
+                            runBusy { core.callObject("recv") }
+                            refreshLists()
+                        }
+                    }) { Text("Check messages") }
+                }
+                if (error != null) {
+                    Text(
+                        "Error: $error",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                }
+                val target = chatTarget
+                if (target != null && me != null) {
+                    ChatScreen(
+                        core = core,
+                        target = target,
+                        me = me.account,
+                        history = history,
+                        busy = busy,
+                        onBack = { chatTarget = null },
+                        onChanged = { scope.launch { refreshLists() } },
+                        onError = { error = it }
+                    )
+                } else {
+                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                        MainTab.values().forEach { t ->
+                            TextButton(
+                                onClick = { tab = t },
+                                colors = if (tab == t) ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                ) else ButtonDefaults.textButtonColors()
+                            ) { Text(t.name) }
+                        }
+                    }
+                    when (tab) {
+                        MainTab.Chats -> ChatsScreen(
+                            contacts = contacts,
+                            groups = groups,
+                            onOpenContact = { chatTarget = ChatTarget.Direct(it) },
+                            onOpenGroup = { chatTarget = ChatTarget.GroupChat(it.id, it.name) }
+                        )
+                        MainTab.Contacts -> ContactsScreen(
+                            core = core,
+                            contacts = contacts,
+                            busy = busy,
+                            onChanged = { scope.launch { refreshLists() } },
+                            run = { block -> launchBusy(block) }
+                        )
+                        MainTab.Groups -> GroupsScreen(
+                            core = core,
+                            groups = groups,
+                            busy = busy,
+                            onOpenGroup = { chatTarget = ChatTarget.GroupChat(it.id, it.name) },
+                            onChanged = { scope.launch { refreshLists() } },
+                            run = { block -> launchBusy(block) }
+                        )
+                        MainTab.Identity -> IdentityScreen(
+                            core = core,
+                            account = me,
+                            busy = busy,
+                            onCopy = { copy(it) },
+                            onLock = {
+                                scope.launch {
+                                    runBusy { core.callObject("lock") }
+                                    account = null
+                                    contacts = emptyList()
+                                    groups = emptyList()
+                                    history = emptyList()
+                                    chatTarget = null
+                                    phase = Phase.Gate
                                 }
-                                relayStatus = result.fold(
-                                    onSuccess = { "Relay reachable: $it" },
-                                    onFailure = { "Relay check failed: ${it.message}" }
+                            },
+                            run = { block -> launchBusy(block) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppIcon(sizeDp: Int) {
+    Image(
+        painter = painterResource(R.drawable.ic_parachat_logo),
+        contentDescription = "ParaChat",
+        modifier = Modifier.size(sizeDp.dp)
+    )
+}
+
+/** Bounded, selectable secret display (never expands to fill the screen). */
+@Composable
+private fun SecretBox(label: String, value: String, onCopy: () -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = onCopy) { Text("copy") }
+        }
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 96.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp)
+            ) {
+                SelectionContainer {
+                    Text(chunkText(value, 48), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
+
+private fun chunkText(text: String, width: Int): String =
+    text.chunked(width.coerceAtLeast(1)).joinToString("\n")
+
+@Composable
+private fun PinGateScreen(
+    title: String,
+    subtitle: String? = null,
+    busy: Boolean,
+    error: String?,
+    onUnlock: (String) -> Unit,
+) {
+    var pin by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        AppIcon(72)
+        Spacer(Modifier.height(16.dp))
+        Text(title, style = MaterialTheme.typography.headlineSmall)
+        if (subtitle != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium)
+        }
+        Spacer(Modifier.height(16.dp))
+        OutlinedTextField(
+            value = pin,
+            onValueChange = { pin = it },
+            label = { Text("PIN") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (error != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(
+            enabled = !busy && pin.length >= MIN_PIN,
+            onClick = { onUnlock(pin) }
+        ) { Text(if (busy) "Working…" else "Unlock") }
+        if (pin.isNotEmpty() && pin.length < MIN_PIN) {
+            Spacer(Modifier.height(8.dp))
+            Text("PIN must be at least $MIN_PIN characters.", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun CreateOrLinkScreen(
+    linking: Boolean,
+    busy: Boolean,
+    error: String?,
+    initialServer: String,
+    onSwitchMode: (Boolean) -> Unit,
+    onSubmit: (server: String, code: String, key: String, pin: String) -> Unit,
+) {
+    var server by remember { mutableStateOf(initialServer) }
+    var code by remember { mutableStateOf("") }
+    var key by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        AppIcon(72)
+        Spacer(Modifier.height(16.dp))
+        Text("ParaChat", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.height(8.dp))
+        Row {
+            TextButton(onClick = { onSwitchMode(false) }) {
+                Text(if (!linking) "● Create identity" else "Create identity")
+            }
+            TextButton(onClick = { onSwitchMode(true) }) {
+                Text(if (linking) "● Link a device" else "Link a device")
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (linking) {
+            Text(
+                "Join an existing account with a one-time PCL1 link code + key " +
+                    "generated on another device (desktop GUI Identity → Device link, " +
+                    "or `parachat device export`).",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = code, onValueChange = { code = it },
+                label = { Text("Link code (PCL1-…)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = key, onValueChange = { key = it },
+                label = { Text("Link key (64 hex)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        OutlinedTextField(
+            value = server, onValueChange = { server = it },
+            label = { Text("Relay URL") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = pin, onValueChange = { pin = it },
+            label = { Text(if (linking) "New PIN for this device" else "Passphrase / PIN") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = confirm, onValueChange = { confirm = it },
+            label = { Text("Repeat PIN") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (error != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.height(16.dp))
+        val ready = !busy && pin.length >= MIN_PIN && pin == confirm && server.isNotBlank() &&
+            (!linking || (code.isNotBlank() && key.isNotBlank()))
+        Button(enabled = ready, onClick = { onSubmit(server.trim(), code.trim(), key.trim(), pin) }) {
+            Text(if (busy) "Working…" else if (linking) "Link this device" else "Create identity")
+        }
+        if (pin != confirm && confirm.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text("PINs do not match.", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun ChatsScreen(
+    contacts: List<ContactInfo>,
+    groups: List<GroupInfo>,
+    onOpenContact: (String) -> Unit,
+    onOpenGroup: (GroupInfo) -> Unit,
+) {
+    if (contacts.isEmpty() && groups.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            Text("No conversations yet. Add and verify a contact, then chat.")
+        }
+        return
+    }
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        if (contacts.isNotEmpty()) {
+            item { Text("DIRECT", style = MaterialTheme.typography.labelMedium) }
+            items(contacts) { contact ->
+                ListRow(
+                    title = contact.label,
+                    subtitle = if (contact.verified) "verified" else "UNVERIFIED — tap to verify",
+                    onClick = { onOpenContact(contact.account) }
+                )
+            }
+        }
+        if (groups.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(12.dp))
+                Text("GROUPS", style = MaterialTheme.typography.labelMedium)
+            }
+            items(groups) { group ->
+                ListRow(title = "# ${group.name}", subtitle = "group", onClick = { onOpenGroup(group) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ListRow(title: String, subtitle: String, onClick: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), onClick = onClick) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun ChatScreen(
+    core: MobileCore,
+    target: ChatTarget,
+    me: String,
+    history: List<HistoryInfo>,
+    busy: Boolean,
+    onBack: () -> Unit,
+    onChanged: () -> Unit,
+    onError: (String?) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var composer by remember { mutableStateOf("") }
+    val title = when (target) {
+        is ChatTarget.Direct -> target.account.take(8) + "…"
+        is ChatTarget.GroupChat -> "# ${target.name}"
+    }
+    val visible = history.filter { entry ->
+        when (target) {
+            is ChatTarget.Direct ->
+                entry.group == null &&
+                    ((entry.from == target.account && entry.to == me) ||
+                        (entry.from == me && entry.to == target.account))
+            is ChatTarget.GroupChat -> entry.group == target.id
+        }
+    }.sortedWith(compareBy<HistoryInfo> { it.sentAt }.thenBy { it.at })
+
+    suspend fun refreshFromRelay() {
+        try {
+            withContext(Dispatchers.IO) { core.callObject("recv") }
+        } catch (e: MobileException) {
+            onError(e.message)
+        }
+        onChanged()
+    }
+
+    LaunchedEffect(target) {
+        refreshFromRelay()
+        while (true) {
+            delay(20_000)
+            refreshFromRelay()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("‹ Back") }
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.weight(1f))
+            TextButton(enabled = !busy, onClick = { scope.launch { refreshFromRelay() } }) {
+                Text("Refresh")
+            }
+        }
+        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            items(visible) { entry ->
+                val mine = entry.outgoing
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp),
+                    horizontalAlignment = if (mine) Alignment.End else Alignment.Start
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .background(
+                                if (mine) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(10.dp)
+                    ) {
+                        Column {
+                            if (!mine && target is ChatTarget.GroupChat) {
+                                Text(entry.from.take(8), style = MaterialTheme.typography.labelSmall)
+                            }
+                            Text(entry.text, style = MaterialTheme.typography.bodyMedium)
+                            if (entry.fileName != null) {
+                                Text(
+                                    "[file] ${entry.fileName} (${entry.fileSize ?: 0} bytes)",
+                                    style = MaterialTheme.typography.bodySmall
                                 )
                             }
-                        }) {
-                            Text("Check relay")
+                            Text(
+                                fmtTime(entry.sentAt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        if (relayStatus.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(relayStatus, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (entry.warning != null) {
+                        Text(
+                            entry.warning,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+            if (visible.isEmpty()) {
+                item {
+                    Text(
+                        "No messages yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = composer,
+                onValueChange = { composer = it },
+                label = { Text("Message") },
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                enabled = !busy && composer.isNotBlank(),
+                onClick = {
+                    val text = composer
+                    composer = ""
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                when (target) {
+                                    is ChatTarget.Direct -> core.callObject(
+                                        "send_text",
+                                        JSONObject().put("uid", target.account).put("text", text)
+                                    )
+                                    is ChatTarget.GroupChat -> core.callObject(
+                                        "group_send",
+                                        JSONObject().put("name", target.name).put("text", text)
+                                    )
+                                }
+                            }
+                            onChanged()
+                        } catch (e: MobileException) {
+                            onError(e.message)
+                        }
+                    }
+                }
+            ) { Text("Send") }
+        }
+    }
+}
+
+@Composable
+private fun ContactsScreen(
+    core: MobileCore,
+    contacts: List<ContactInfo>,
+    busy: Boolean,
+    onChanged: () -> Unit,
+    run: (suspend () -> Unit) -> Unit,
+) {
+    var uid by remember { mutableStateOf("") }
+    var alias by remember { mutableStateOf("") }
+    val verifyCodes = remember { mutableStateMapOf<String, String>() }
+    var confirmDelete by remember { mutableStateOf<String?>(null) }
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = uid, onValueChange = { uid = it },
+                label = { Text("Contact UID (32 hex)") },
+                singleLine = true, modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            OutlinedTextField(
+                value = alias, onValueChange = { alias = it },
+                label = { Text("Alias (optional)") },
+                singleLine = true, modifier = Modifier.weight(1f)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            enabled = !busy && uid.isNotBlank(),
+            onClick = {
+                val u = uid.trim()
+                val a = alias.trim()
+                uid = ""
+                alias = ""
+                run {
+                    withContext(Dispatchers.IO) {
+                        core.callObject("add_contact", JSONObject().put("uid", u).put("alias", a))
+                    }
+                    onChanged()
+                }
+            }
+        ) { Text("Add contact") }
+        Spacer(Modifier.height(16.dp))
+        if (contacts.isEmpty()) {
+            Text("No contacts yet.")
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                items(contacts) { contact ->
+                    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                "${contact.label}  " + if (contact.verified) "VERIFIED" else "UNVERIFIED",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(contact.account, style = MaterialTheme.typography.bodySmall)
+                            Text("SAS: ${contact.sas}", style = MaterialTheme.typography.bodySmall)
+                            Text("${contact.devices} device(s)", style = MaterialTheme.typography.bodySmall)
+                            if (!contact.verified) {
+                                Spacer(Modifier.height(6.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedTextField(
+                                        value = verifyCodes[contact.account] ?: "",
+                                        onValueChange = { verifyCodes[contact.account] = it },
+                                        label = { Text("SAS from them") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Button(
+                                        enabled = !busy && !(verifyCodes[contact.account].isNullOrBlank()),
+                                        onClick = {
+                                            val code = verifyCodes[contact.account] ?: ""
+                                            run {
+                                                withContext(Dispatchers.IO) {
+                                                    core.callObject(
+                                                        "verify_contact",
+                                                        JSONObject().put("uid", contact.account).put("code", code)
+                                                    )
+                                                }
+                                                onChanged()
+                                            }
+                                        }
+                                    ) { Text("Verify") }
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            if (confirmDelete == contact.account) {
+                                Row {
+                                    Button(
+                                        enabled = !busy,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error
+                                        ),
+                                        onClick = {
+                                            confirmDelete = null
+                                            run {
+                                                withContext(Dispatchers.IO) {
+                                                    core.callObject(
+                                                        "delete_contact",
+                                                        JSONObject().put("uid", contact.account)
+                                                    )
+                                                }
+                                                onChanged()
+                                            }
+                                        }
+                                    ) { Text("Confirm delete") }
+                                    Spacer(Modifier.width(8.dp))
+                                    TextButton(onClick = { confirmDelete = null }) { Text("Keep") }
+                                }
+                            } else {
+                                TextButton(enabled = !busy, onClick = { confirmDelete = contact.account }) {
+                                    Text("Delete contact")
+                                }
+                            }
                         }
                     }
                 }
@@ -168,3 +825,231 @@ fun ParaChatAppRoot() {
         }
     }
 }
+
+@Composable
+private fun GroupsScreen(
+    core: MobileCore,
+    groups: List<GroupInfo>,
+    busy: Boolean,
+    onOpenGroup: (GroupInfo) -> Unit,
+    onChanged: () -> Unit,
+    run: (suspend () -> Unit) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var members by remember { mutableStateOf("") }
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        OutlinedTextField(
+            value = name, onValueChange = { name = it },
+            label = { Text("Group name") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = members, onValueChange = { members = it },
+            label = { Text("Member UIDs (comma separated)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(
+            enabled = !busy && name.isNotBlank(),
+            onClick = {
+                val groupName = name.trim()
+                val memberList = members.split(',', ';', ' ', '\n')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                name = ""
+                members = ""
+                run {
+                    withContext(Dispatchers.IO) {
+                        core.callObject(
+                            "create_group",
+                            JSONObject()
+                                .put("name", groupName)
+                                .put("members", JSONArray(memberList))
+                        )
+                    }
+                    onChanged()
+                }
+            }
+        ) { Text("Create group") }
+        Spacer(Modifier.height(16.dp))
+        if (groups.isEmpty()) {
+            Text("No groups yet.")
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                items(groups) { group ->
+                    ListRow(
+                        title = "# ${group.name}",
+                        subtitle = "${group.members.size} member(s)" + if (group.isCreator) " · you are the creator" else "",
+                        onClick = { onOpenGroup(group) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IdentityScreen(
+    core: MobileCore,
+    account: AccountInfo?,
+    busy: Boolean,
+    onCopy: (String) -> Unit,
+    onLock: () -> Unit,
+    run: (suspend () -> Unit) -> Unit,
+) {
+    var linkCode by remember { mutableStateOf<String?>(null) }
+    var linkKey by remember { mutableStateOf<String?>(null) }
+    var devices by remember { mutableStateOf<List<DeviceInfo>>(emptyList()) }
+    var confirmUnlink by remember { mutableStateOf<String?>(null) }
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AppIcon(40)
+            Spacer(Modifier.width(12.dp))
+            Text("Identity", style = MaterialTheme.typography.headlineSmall)
+        }
+        Spacer(Modifier.height(12.dp))
+        if (account != null) {
+            InfoRow("Profile", account.profile)
+            InfoRow("UID", account.account, onCopy)
+            InfoRow("Device", account.deviceId, onCopy)
+            InfoRow("Mailbox", account.mailbox, onCopy)
+            InfoRow("Relay", account.server)
+            InfoRow("Tier", account.tier)
+            Spacer(Modifier.height(8.dp))
+            SecretBox("Recovery key", account.recoveryKey, onCopy = { onCopy(account.recoveryKey) })
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (account.recoveryPublishedAt == 0L) "Recovery backup: not published"
+                else "Recovery backup: published ${fmtTime(account.recoveryPublishedAt)}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                enabled = !busy,
+                onClick = {
+                    run {
+                        withContext(Dispatchers.IO) { core.callObject("publish_recovery") }
+                    }
+                }
+            ) { Text("Publish recovery backup") }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Device link (multi-device)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Generate a one-time PCL1 code + key for another device/profile of this account.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        Spacer(Modifier.height(8.dp))
+        Row {
+            Button(
+                enabled = !busy,
+                onClick = {
+                    run {
+                        val data = withContext(Dispatchers.IO) { core.callObject("export_link") }
+                        linkCode = data.optString("code")
+                        linkKey = data.optString("key")
+                    }
+                }
+            ) { Text("Generate link code") }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(
+                enabled = !busy,
+                onClick = {
+                    run {
+                        val arr = withContext(Dispatchers.IO) { core.callArray("list_devices") }
+                        devices = (0 until arr.length()).map { (arr.get(it) as JSONObject).toDeviceInfo() }
+                    }
+                }
+            ) { Text("Refresh devices") }
+        }
+        if (linkCode != null && linkKey != null) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Treat both as secrets. Anyone with both can link their device to this account.",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
+            Spacer(Modifier.height(8.dp))
+            SecretBox("1 · Link code", linkCode ?: "", onCopy = { onCopy(linkCode ?: "") })
+            Spacer(Modifier.height(8.dp))
+            SecretBox("2 · Link key", linkKey ?: "", onCopy = { onCopy(linkKey ?: "") })
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { linkCode = null; linkKey = null }) {
+                Text("Done — clear code and key from screen")
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Linked devices", style = MaterialTheme.typography.titleMedium)
+        if (devices.isEmpty()) {
+            Text("Press “Refresh devices” to load the list.", style = MaterialTheme.typography.bodySmall)
+        } else {
+            devices.forEach { device ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            device.deviceId + if (device.thisDevice) "  (this device)" else "",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            "mailbox ${device.mailbox.take(8)}… · registered " +
+                                if (device.createdAt == 0L) "before device tracking" else fmtTime(device.createdAt),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (!device.thisDevice) {
+                        if (confirmUnlink == device.deviceId) {
+                            Button(
+                                enabled = !busy,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                onClick = {
+                                    confirmUnlink = null
+                                    run {
+                                        withContext(Dispatchers.IO) {
+                                            core.callObject(
+                                                "unlink_device",
+                                                JSONObject().put("device_id", device.deviceId)
+                                            )
+                                        }
+                                        val arr = withContext(Dispatchers.IO) { core.callArray("list_devices") }
+                                        devices = (0 until arr.length()).map {
+                                            (arr.get(it) as JSONObject).toDeviceInfo()
+                                        }
+                                    }
+                                }
+                            ) { Text("Confirm revoke") }
+                            Spacer(Modifier.width(8.dp))
+                            TextButton(onClick = { confirmUnlink = null }) { Text("Keep") }
+                        } else {
+                            TextButton(enabled = !busy, onClick = { confirmUnlink = device.deviceId }) {
+                                Text("revoke")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        OutlinedButton(enabled = !busy, onClick = onLock) { Text("Lock profile") }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String, onCopy: ((String) -> Unit)? = null) {
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("$label: ", style = MaterialTheme.typography.labelLarge)
+        Text(value, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+        if (onCopy != null) {
+            TextButton(onClick = { onCopy(value) }) { Text("copy") }
+        }
+    }
+}
+
+private fun fmtTime(unixSecs: Long): String =
+    SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date(unixSecs * 1000))
+
+private fun <T> JSONArray.mapObjects(transform: (JSONObject) -> T): List<T> =
+    (0 until length()).map { transform(get(it) as JSONObject) }
+

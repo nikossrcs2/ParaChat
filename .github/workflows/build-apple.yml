@@ -98,6 +98,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust FFI xcframework
+        run: bash mobile/ios/build-rust.sh
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

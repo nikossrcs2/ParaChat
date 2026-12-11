@@ -44,6 +44,11 @@ android {
         kotlinCompilerExtensionVersion = "1.5.11"
     }
     packaging {
+        jniLibs {
+            // Extract .so at install so System.loadLibrary works on all
+            // supported API levels regardless of APK alignment.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

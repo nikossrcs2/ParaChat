@@ -1,0 +1,29 @@
+[package]
+name = "parachat-mobile-ffi"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+description = "JSON dispatch core shared by the Android (JNI) and iOS (C ABI) ParaChat clients. All protocol logic lives in parachat-client; this crate only marshals requests/responses."
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+parachat-client.workspace = true
+parachat-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+# JNI entry points are compiled only for Android targets; the C ABI below
+# is used on iOS. The crate still builds and tests on desktop hosts.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+parachat-testkit = { path = "../parachat-testkit" }
+tempfile.workspace = true

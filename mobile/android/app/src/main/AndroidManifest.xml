@@ -7,7 +7,9 @@
     <application
         android:name=".ParaChatApp"
         android:allowBackup="false"
-        android:icon="@drawable/ic_parachat_logo"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:extractNativeLibs="true"
         android:label="ParaChat"
         android:supportsRtl="true"
         android:theme="@style/Theme.ParaChat">

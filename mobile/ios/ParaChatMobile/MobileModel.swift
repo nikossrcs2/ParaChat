@@ -1,0 +1,229 @@
+import Foundation
+
+enum Phase {
+    case gate, create, link, createdInfo, rotate, main
+}
+
+enum MainTab: Hashable {
+    case chats, contacts, groups, identity
+}
+
+enum ChatTarget: Hashable {
+    case direct(account: String)
+    case group(id: String, name: String)
+}
+
+struct SentResult: Decodable {
+    let sent: UInt32
+}
+
+struct DevicesListResult: Decodable {
+    // placeholder to keep Decodable imports obvious; device lists decode directly
+    let sent: UInt32?
+}
+
+/// Owns the Rust core and all UI state. Every native call runs on a detached
+/// task (the Rust side block_on()s its own Tokio runtime, which must never
+/// be entered from a runtime thread or the main thread).
+@MainActor
+final class MobileModel: ObservableObject {
+    static let defaultServer = "https://parachatrelay.tail1982df.ts.net"
+    static let profile = "main"
+    static let minPinLength = 8
+
+    let core: MobileCore
+
+    @Published var phase: Phase
+    @Published var account: AccountInfo?
+    @Published var contacts: [ContactInfo] = []
+    @Published var groups: [GroupInfo] = []
+    @Published var history: [HistoryInfo] = []
+    @Published var busy = false
+    @Published var error: String?
+    @Published var tab: MainTab = .chats
+    @Published var serverUrl: String = MobileModel.defaultServer
+
+    init() {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dataDir = support.appendingPathComponent("ParaChat", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        self.core = MobileCore(dataDir: dataDir.path)
+        let profilePath = dataDir.appendingPathComponent("profiles/\(Self.profile).pc").path
+        self.phase = FileManager.default.fileExists(atPath: profilePath) ? .gate : .create
+    }
+
+    private func run<T>(_ work: @escaping (MobileCore) throws -> T) async -> T? {
+        busy = true
+        error = nil
+        defer { busy = false }
+        let core = self.core
+        do {
+            return try await Task.detached(priority: .userInitiated) { try work(core) }.value
+        } catch let e as MobileCore.MobileError {
+            error = e.message
+            return nil
+        } catch {
+            self.error = "\(error)"
+            return nil
+        }
+    }
+
+    func open(pin: String) async {
+        guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
+            try core.callDecoded("open", [
+                "profile": Self.profile,
+                "data_dir": core.dataDir,
+                "server": self.serverUrl,
+                "pin": pin,
+            ])
+        }) else { return }
+        enterMain(info)
+    }
+
+    func create(server: String, pin: String) async {
+        serverUrl = server
+        guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
+            try core.callDecoded("init", [
+                "profile": Self.profile,
+                "data_dir": core.dataDir,
+                "server": server,
+                "pin": pin,
+            ])
+        }) else { return }
+        account = info
+        phase = .createdInfo
+    }
+
+    func link(server: String, code: String, key: String, pin: String) async {
+        serverUrl = server
+        guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
+            try core.callDecoded("import_link", [
+                "profile": Self.profile,
+                "data_dir": core.dataDir,
+                "server": server,
+                "code": code,
+                "key": key,
+                "pin": pin,
+            ])
+        }) else { return }
+        account = info
+        phase = .createdInfo
+    }
+
+    func rotatePin(newPin: String) async {
+        guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
+            try core.callDecoded("rotate_pin", ["new_pin": newPin])
+        }) else { return }
+        enterMain(info)
+    }
+
+    func lock() async {
+        _ = await run { core in try core.callObject("lock") }
+        account = nil
+        contacts = []
+        groups = []
+        history = []
+        phase = .gate
+    }
+
+    private func enterMain(_ info: AccountInfo) {
+        account = info
+        phase = info.pinRotationDue ? .rotate : .main
+        Task { await refreshLists() }
+    }
+
+    func finishCreatedInfo() {
+        phase = .main
+        Task { await refreshLists() }
+    }
+
+    func refreshLists() async {
+        let fetchedContacts: [ContactInfo]? = await run { core in
+            try core.callArrayDecoded("list_contacts")
+        }
+        if let fetchedContacts { contacts = fetchedContacts }
+        let fetchedGroups: [GroupInfo]? = await run { core in
+            try core.callArrayDecoded("list_groups")
+        }
+        if let fetchedGroups { groups = fetchedGroups }
+        let fetchedHistory: [HistoryInfo]? = await run { core in
+            try core.callArrayDecoded("history")
+        }
+        if let fetchedHistory { history = fetchedHistory }
+    }
+
+    func recvAndRefresh() async {
+        _ = await run { core in try core.callObject("recv") }
+        await refreshLists()
+    }
+
+    func sendText(to accountId: String, text: String) async {
+        _ = await run { core in
+            try core.callObject("send_text", ["uid": accountId, "text": text])
+        }
+        await refreshLists()
+    }
+
+    func sendGroup(name: String, text: String) async {
+        _ = await run { core in
+            try core.callObject("group_send", ["name": name, "text": text])
+        }
+        await refreshLists()
+    }
+
+    func addContact(uid: String, alias: String) async {
+        _ = await run { core in
+            try core.callObject("add_contact", ["uid": uid, "alias": alias])
+        }
+        await refreshLists()
+    }
+
+    func verifyContact(uid: String, code: String) async {
+        _ = await run { core in
+            try core.callObject("verify_contact", ["uid": uid, "code": code])
+        }
+        await refreshLists()
+    }
+
+    func deleteContact(uid: String) async {
+        _ = await run { core in
+            try core.callObject("delete_contact", ["uid": uid])
+        }
+        await refreshLists()
+    }
+
+    func createGroup(name: String, members: [String]) async {
+        _ = await run { core in
+            try core.callObject("create_group", ["name": name, "members": members])
+        }
+        await refreshLists()
+    }
+
+    func exportLink() async -> (code: String, key: String)? {
+        await run { core in
+            let dict = try core.callObject("export_link")
+            return (dict["code"] as? String ?? "", dict["key"] as? String ?? "")
+        }
+    }
+
+    func listDevices() async -> [DeviceInfo]? {
+        await run { core in
+            try core.callArrayDecoded("list_devices")
+        }
+    }
+
+    func unlinkDevice(deviceId: String) async -> [DeviceInfo]? {
+        _ = await run { core in
+            try core.callObject("unlink_device", ["device_id": deviceId])
+        }
+        return await listDevices()
+    }
+
+    func publishRecovery() async {
+        if let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
+            try core.callDecoded("publish_recovery")
+        }) {
+            account = info
+        }
+    }
+}

@@ -1,0 +1,4 @@
+module ParaChatMobileFFI {
+    header "pm_ffi.h"
+    export *
+}

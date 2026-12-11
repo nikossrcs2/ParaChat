@@ -61,3 +61,6 @@ mobile/ios/*.xcodeproj/
 mobile/ios/build-dd/
 mobile/ios/Payload/
 mobile/ios/*.ipa
+# Rust mobile FFI build outputs (built by CI / build-rust.sh).
+mobile/ios/rust/
+mobile/android/app/src/main/jniLibs/
