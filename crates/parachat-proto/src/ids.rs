@@ -188,4 +188,15 @@ mod tests {
     fn rejects_short_ids() {
         assert!("abcd".parse::<AccountId>().is_err());
     }
+
+    #[test]
+    fn account_id_matches_reference_vector() {
+        // Shared with the Android prototype's ParaChatCrypto.deriveAccountId
+        // (mobile/android CryptoTest) so the two implementations cannot drift.
+        let master_pub: [u8; 32] = core::array::from_fn(|i| i as u8);
+        assert_eq!(
+            account_id_from_master(&master_pub).to_hex(),
+            "bdb11d9d72cffc59a8c713a250b7f6db"
+        );
+    }
 }

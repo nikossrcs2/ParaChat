@@ -5,15 +5,25 @@ exploratory UI prototype only. It has **no working ParaChat client** behind
 the screens:
 
 - There is no Olm/Megolm implementation, no sealed-sender handling, and no
-  real account creation, linking, sending, or receiving. The PIN gate,
-  "linked successfully" messages, and "Connected & Multi-Device Synced"
-  status text in earlier drafts were placeholders, not functionality.
-- Several derivations in the prototype crypto stubs (e.g. the Android
-  SHA-256 account-id hash) do **not** match the real protocol (BLAKE3
-  fingerprints, BLAKE3 token hashes, hourly epoch chain). Do not enter real
-  keys, recovery keys, or master secrets into these builds.
-- The vendored Gradle distributions and JDK under `android/` are local
-  tooling only and are git-ignored; they are not part of the project.
+  real account creation, linking, sending, or receiving. The PIN gate is a
+  local harness only (minimum length, per-install salt, failed-attempt
+  limit, 48h panic wipe — semantics mirrored on Android and iOS; iOS still
+  hashes with salted SHA-256 rather than Argon2id). The Android build can
+  check relay reachability (`/v1/health`) from its status card; that is
+  the only network call wired up.
+- Do not enter real keys, recovery keys, or master secrets into these
+  builds. Neither mobile UI solicits key material any more.
+
+Build status:
+
+- **Android:** builds. `mobile/android/gradlew assembleDebug` (JDK 17 +
+  Android SDK 34) produces `app/build/outputs/apk/debug/app-debug.apk`.
+  The Gradle wrapper is a real generated wrapper; the vendored
+  `gradle-*/` distributions and `jdk17/` in that directory are local
+  tooling only, git-ignored, and not needed by the wrapper.
+- **iOS:** source-only. There is no Xcode project in this repository and
+  iOS cannot be built on Windows; the Swift sources are patched to match
+  the Android stub's behavior but are uncompiled here.
 
 The supported ParaChat clients with real multi-device linking are the Rust
 desktop GUI and CLI in `crates/parachat-gui` and `crates/parachat-client`.

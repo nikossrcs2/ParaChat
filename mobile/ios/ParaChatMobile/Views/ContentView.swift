@@ -4,10 +4,7 @@ struct ContentView: View {
     @State private var isAuthenticated = false
     @State private var isMultiSessionMode = false
     @State private var pinInput = ""
-    @State private var uidInput = ""
-    @State private var masterKeyInput = ""
     @State private var errorMessage = ""
-    @State private var successMessage = ""
     @State private var isWiped = false
 
     var body: some View {
@@ -26,38 +23,16 @@ struct ContentView: View {
                     }
                     .padding()
                 } else if isMultiSessionMode {
+                    // No key-entry fields by design: this prototype must not
+                    // solicit master secrets it cannot use. Real linking is
+                    // a PCL1 code imported in the desktop GUI or CLI.
                     VStack(spacing: 16) {
                         Text("Multi-Session Device Login")
                             .font(.title)
-                        Text("Link this iOS device using your Master Key & UID\n(Keeps other client sessions active)")
-                            .font(.caption)
+                        Text("Mobile device linking is not implemented in this prototype.\n\nUse the desktop GUI (Identity → Device link) or the CLI (`parachat device export`) to link a device, then import the PCL1 code on the new desktop/CLI profile.")
+                            .font(.body)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
-
-                        TextField("Account UID (32 hex)", text: $uidInput)
-                            .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .frame(width: 280)
-
-                        SecureField("Master Secret Key (Hex)", text: $masterKeyInput)
-                            .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .frame(width: 280)
-
-                        if !errorMessage.isEmpty {
-                            Text(errorMessage)
-                                .foregroundColor(.red)
-                        }
-                        if !successMessage.isEmpty {
-                            Text(successMessage)
-                                .foregroundColor(.green)
-                        }
-
-                        Button("Link Secondary Device") {
-                            // Prototype only: no linking is implemented here.
-                            // Use a PCL1 code from the desktop GUI or CLI.
-                            errorMessage = "Mobile device linking is not implemented in this prototype. Use the desktop GUI or CLI to link a device (PCL1 code)."
-                            successMessage = ""
-                        }
-                        .buttonStyle(.borderedProminent)
 
                         Button("Back to PIN Unlock") {
                             isMultiSessionMode = false
@@ -82,16 +57,24 @@ struct ContentView: View {
                         }
 
                         Button("Unlock Profile") {
-                            let valid = ParaChatCrypto.enforcePinPolicyAndGraceWindow(pin: pinInput)
-                            if valid {
+                            if pinInput.count < ParaChatCrypto.minPinLength {
+                                errorMessage = "PIN must be at least \(ParaChatCrypto.minPinLength) characters."
+                                return
+                            }
+                            switch ParaChatCrypto.enforcePinPolicyAndGraceWindow(pin: pinInput) {
+                            case .unlocked:
+                                errorMessage = ""
+                                pinInput = ""
                                 isAuthenticated = true
-                            } else {
+                            case .wrongPin:
+                                errorMessage = "Incorrect PIN."
+                            case .wiped:
                                 isWiped = true
                             }
                         }
                         .buttonStyle(.borderedProminent)
 
-                        Button("Login with Master Key (Multi-Session)") {
+                        Button("About device linking") {
                             isMultiSessionMode = true
                         }
                         .font(.caption)
@@ -101,7 +84,7 @@ struct ContentView: View {
                     VStack(spacing: 16) {
                         Text("ParaChat Secure iOS")
                             .font(.title)
-                        Text("Zero-trust E2E encrypted messaging active.")
+                        Text("Prototype UI only. The desktop GUI and CLI are the real ParaChat clients; this build cannot send or receive messages.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
 
