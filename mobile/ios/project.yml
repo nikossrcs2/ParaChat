@@ -26,7 +26,9 @@ targets:
       - path: ParaChatMobile
     dependencies:
       # Built by ../build-rust.sh (cargo staticlibs -> xcframework).
+      # Static: linked into the binary, not embedded in the bundle.
       - framework: rust/ParaChatMobileFFI.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.parachat.mobile
