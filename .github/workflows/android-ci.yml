@@ -72,11 +72,15 @@ jobs:
 
       - name: Build debug APK
         working-directory: mobile/android
-        run: ./gradlew assembleDebug lintDebug --console=plain
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug lintDebug --console=plain
 
       - name: Build release APK (unsigned)
         working-directory: mobile/android
-        run: ./gradlew assembleRelease --console=plain
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --console=plain
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
