@@ -2390,7 +2390,8 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::admin_profile;
+    use super::{admin_profile, direct_entry, worker::HistoryView};
+    use parachat_proto::AccountId;
 
     #[test]
     fn relay_admin_menu_is_only_for_the_admin_profile() {
@@ -2401,5 +2402,32 @@ mod tests {
         assert!(!admin_profile("bob"));
         assert!(!admin_profile("administrator"));
         assert!(!admin_profile(""));
+    }
+
+    #[test]
+    fn direct_chat_filter_files_synced_copies_under_the_recipient() {
+        fn entry(from: AccountId, to: Option<AccountId>) -> HistoryView {
+            HistoryView {
+                at: 0,
+                sent_at: 0,
+                from,
+                from_label: "x".into(),
+                to,
+                group: None,
+                text: "hi".into(),
+                warning: None,
+                outgoing: false,
+                file: None,
+            }
+        }
+        let me = AccountId::random();
+        let bob = AccountId::random();
+        // Sent here, and a self-sync copy received on a linked device, both
+        // carry to=Bob and must show in Bob's chat on either device.
+        assert!(direct_entry(&entry(me, Some(bob)), me, bob));
+        assert!(direct_entry(&entry(bob, Some(me)), me, bob));
+        // Legacy copies recorded before payloads carried a recipient stay
+        // unfiled (to=me) rather than being shown in every chat.
+        assert!(!direct_entry(&entry(me, Some(me)), me, bob));
     }
 }

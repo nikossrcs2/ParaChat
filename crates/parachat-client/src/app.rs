@@ -210,9 +210,12 @@ pub async fn restore_from_recovery(
 /// Everything a new device needs to join this account, minus anything that
 /// belongs to this device alone. It is encrypted under a fresh one-time link
 /// key (see [`export_device_link`]); without that key the code is opaque, and
-/// the key is never stored. History and Olm sessions are deliberately not
-/// transferred: sessions are per-device-pair, and the new device receives
-/// its own copies of messages from now on.
+/// the key is never stored. Olm sessions are deliberately not transferred:
+/// sessions are per-device-pair, and the new device receives its own copies
+/// of messages from now on. History up to the export moment *is* included
+/// (the payload is already encrypted and contains the master secret, so
+/// this adds no exposure) so the linked device opens with the conversation
+/// context instead of blank chats.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DeviceLinkPayload {
     pub v: u8,
@@ -222,6 +225,7 @@ pub struct DeviceLinkPayload {
     pub contacts: Vec<Contact>,
     pub groups: Vec<Group>,
     pub inbound_groups: std::collections::BTreeMap<String, Vec<u8>>,
+    pub history: Vec<crate::state::HistoryEntry>,
     pub epoch_seed: Key32,
     pub epoch: u32,
     /// The account's shared recovery key. Every linked device holds the
@@ -284,6 +288,7 @@ pub fn export_device_link(client: &Client) -> anyhow::Result<ExportedDeviceLink>
         contacts,
         groups,
         inbound_groups: client.state.inbound_groups.clone(),
+        history: client.state.history.clone(),
         epoch_seed: client.state.epoch_seed,
         epoch: client.state.epoch,
         recovery_key: client.state.recovery_key,
@@ -418,6 +423,7 @@ pub async fn import_device_link(
         })
         .collect();
     state.inbound_groups = payload.inbound_groups;
+    state.history = payload.history;
     state.epoch_seed = payload.epoch_seed;
     // A source device with a clock ahead of ours must not wedge the chain.
     state.epoch = payload.epoch.min(current_epoch());
@@ -689,12 +695,13 @@ pub async fn send_text(client: &mut Client, to: &AccountId, text: &str) -> anyho
             contact.account
         );
     }
-    let payload = Payload::new(
+    let mut payload = Payload::new(
         client.state.epoch,
         PayloadKind::Text {
             text: text.to_string(),
         },
     );
+    payload.to = Some(*to);
     let sent = send_payload_to_contact(client, &contact, &payload).await?;
     client.state.history.push(HistoryEntry {
         at: now_unix(),
@@ -847,13 +854,14 @@ pub async fn send_file(
     }
     let file = prepare_attachment(client, path).await?;
     let meta = file_payload(&file)?;
-    let payload = Payload::new(
+    let mut payload = Payload::new(
         client.state.epoch,
         PayloadKind::File {
             file: meta,
             caption: caption.to_string(),
         },
     );
+    payload.to = Some(*to);
     let sent = send_payload_to_contact(client, &contact, &payload).await?;
     let text = if caption.trim().is_empty() {
         file.name.clone()
@@ -1820,6 +1828,18 @@ fn process_payload(client: &mut Client, sender: AccountId, payload_bytes: &[u8])
         Err(err) => return Outcome::Invalid(format!("bad payload: {err}")),
     };
     let warning = clock_warning(&payload);
+    // Filing recipient for direct messages. A third-party sender payload is
+    // always addressed to this device (it was sealed to us), whatever its
+    // `to` claim says. A self-sync copy is authenticated against our own
+    // published bundle in `process_sealed`, so there the sender device's
+    // intended recipient is honored — that is what lets a linked device
+    // file a sibling's sent message under the right conversation instead
+    // of as addressed to itself.
+    let direct_to = if sender == client.state.account {
+        payload.to.unwrap_or(client.state.account)
+    } else {
+        client.state.account
+    };
     match payload.kind {
         PayloadKind::Text { text } => {
             let name = display_name(client, &sender);
@@ -1831,7 +1851,7 @@ fn process_payload(client: &mut Client, sender: AccountId, payload_bytes: &[u8])
             client.state.history.push(HistoryEntry {
                 at: now_unix(),
                 from: sender,
-                to: Some(client.state.account),
+                to: Some(direct_to),
                 group: None,
                 text,
                 sent_at: payload.sent_at,
@@ -1867,7 +1887,7 @@ fn process_payload(client: &mut Client, sender: AccountId, payload_bytes: &[u8])
             client.state.history.push(HistoryEntry {
                 at: now_unix(),
                 from: sender,
-                to: Some(client.state.account),
+                to: Some(direct_to),
                 group: None,
                 text: if caption.trim().is_empty() {
                     entry.name.clone()

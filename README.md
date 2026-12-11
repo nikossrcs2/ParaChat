@@ -175,8 +175,11 @@ linked device gets its own device keys, mailbox, relay credential, Olm
 account and PIN, but shares the account identity: verified contacts, group
 membership/inbound keys, and the account recovery key carry over, and
 senders fan out one encrypted copy per device. Messages either device sends
-are carbon-copied to the account's other devices, so conversations stay in
-sync from the moment of linking (earlier history is not transferred).
+are carbon-copied to the account's other devices so they appear in the same
+conversations everywhere, and history up to the moment of linking is
+included in the link code. (Copies deposited only to another device's
+mailbox before linking are not retroactively re-delivered; their text and
+file keys are in the transferred history.)
 
 To link a second device, generate a one-time link code on an existing
 device and import it on the new one:

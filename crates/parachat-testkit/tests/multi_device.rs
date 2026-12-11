@@ -18,6 +18,16 @@ fn history_count(client: &Client, text: &str) -> usize {
         .count()
 }
 
+fn history_to(client: &Client, text: &str) -> Option<parachat_proto::AccountId> {
+    client
+        .state
+        .history
+        .iter()
+        .rev()
+        .find(|entry| entry.text == text)
+        .and_then(|entry| entry.to)
+}
+
 async fn link(
     dir: &std::path::Path,
     source: &Client,
@@ -94,6 +104,9 @@ async fn linked_device_receives_sends_and_syncs() {
         .get(&bob_id)
         .expect("bob contact transferred");
     assert!(bob_on_phone.verified);
+    // History up to linking carries over, so the linked device does not
+    // open on blank chats.
+    assert_eq!(history_count(&alice_phone, "before link"), 1);
     // The account recovery key is shared, so a backup published from either
     // device restores with the same saved UID+key.
     assert_eq!(alice_phone.state.recovery_key, alice.state.recovery_key);
@@ -142,6 +155,21 @@ async fn linked_device_receives_sends_and_syncs() {
         "messages: {:?}",
         received.messages
     );
+    // The synced copy is filed under Bob (the real recipient), not under
+    // Alice herself — otherwise the GUI chat filter hides it on this device.
+    assert_eq!(history_to(&alice, "from phone"), Some(bob_id));
+
+    // And the other direction: a message sent on the primary device appears
+    // in Bob's chat on the linked device, filed under Bob there too.
+    app::send_text(&mut alice, &bob_id, "from primary")
+        .await
+        .expect("primary send");
+    let received = app::recv(&mut bob).await.expect("bob recv primary");
+    assert!(received.messages.iter().any(|l| l.contains("from primary")));
+    let received = app::recv(&mut alice_phone).await.expect("phone recv sync");
+    assert!(received.messages.iter().any(|l| l.contains("from primary")));
+    assert_eq!(history_count(&alice_phone, "from primary"), 1);
+    assert_eq!(history_to(&alice_phone, "from primary"), Some(bob_id));
 
     // Groups created now are usable from the linked device, and a device
     // linked later inherits the group record and inbound keys.

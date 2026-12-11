@@ -8,6 +8,15 @@ pub struct Payload {
     pub v: u8,
     pub sent_at: u64,
     pub epoch: u32,
+    /// Intended recipient account for direct messages. Every fan-out copy
+    /// (per recipient device, plus self-sync copies to the sender's other
+    /// devices) carries the same payload; without this, a linked device
+    /// receiving a carbon copy of a message its sibling sent could only
+    /// file it as addressed to itself. `None` on payloads from older
+    /// clients (top-level field: old decoders ignore it, new decoders
+    /// default it). Receivers only honor it for authenticated self-sync.
+    #[serde(default)]
+    pub to: Option<AccountId>,
     pub kind: PayloadKind,
 }
 
@@ -93,6 +102,7 @@ impl Payload {
             v: PROTOCOL_VERSION,
             sent_at: crate::now_unix(),
             epoch,
+            to: None,
             kind,
         }
     }
@@ -107,12 +117,12 @@ impl Payload {
         }
         // Hard bounds prevent a malicious peer from making the client allocate
         // absurd strings from otherwise valid CBOR.
-        if let PayloadKind::Text { text } = &value.kind {
+        if let PayloadKind::Text { text, .. } = &value.kind {
             if text.len() > 64 * 1024 {
                 return Err(crate::ProtoError::TooLarge);
             }
         }
-        if let PayloadKind::File { file, caption } = &value.kind {
+        if let PayloadKind::File { file, caption, .. } = &value.kind {
             if caption.len() > 64 * 1024 {
                 return Err(crate::ProtoError::TooLarge);
             }
@@ -175,5 +185,43 @@ impl GroupInner {
             file.validate()?;
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pre-recipient wire shape, to prove both directions stay
+    /// compatible: new decoders default `to`, old decoders ignore it.
+    #[derive(Serialize, Deserialize)]
+    struct OldPayload {
+        v: u8,
+        sent_at: u64,
+        epoch: u32,
+        kind: PayloadKind,
+    }
+
+    #[test]
+    fn recipient_field_roundtrips_and_old_bytes_still_decode() {
+        let recipient = AccountId::random();
+        let mut payload = Payload::new(7, PayloadKind::Text { text: "hi".into() });
+        payload.to = Some(recipient);
+        let decoded = Payload::decode(&payload.encode().unwrap()).unwrap();
+        assert_eq!(decoded.to, Some(recipient));
+
+        // Bytes produced by an older client (no `to` key) decode as None.
+        let old = OldPayload {
+            v: PROTOCOL_VERSION,
+            sent_at: payload.sent_at,
+            epoch: 7,
+            kind: PayloadKind::Text { text: "hi".into() },
+        };
+        let decoded = Payload::decode(&to_cbor(&old).unwrap()).unwrap();
+        assert_eq!(decoded.to, None);
+
+        // Bytes produced now still decode through the old shape.
+        let old_decoded: OldPayload = from_cbor(&payload.encode().unwrap()).unwrap();
+        assert!(matches!(old_decoded.kind, PayloadKind::Text { .. }));
     }
 }
