@@ -1,0 +1,140 @@
+name: Build Apple
+
+# One workflow, both Apple platforms:
+#   - macOS: assemble the Rust GUI into an ad-hoc-signed ParaChat.app (zip)
+#   - iOS:   generate the Xcode project with XcodeGen and build an unsigned
+#            .ipa (Payload zip). Sideloading still requires signing with
+#            your own certificate/team — CI has no Apple developer identity.
+# The iOS sources are a UI prototype (no Olm client); see mobile/README.md.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'mobile/**'
+      - '.github/workflows/build-apple.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'mobile/**'
+      - '.github/workflows/build-apple.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  macos-app:
+    name: macOS .app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build ParaChat GUI (release)
+        run: cargo build --release -p parachat-gui
+
+      - name: Assemble and sign ParaChat.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build-apple/ParaChat.app"
+          mkdir -p "$APP/Contents/MacOS"
+          cp target/release/parachat-gui "$APP/Contents/MacOS/ParaChat"
+          chmod +x "$APP/Contents/MacOS/ParaChat"
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>ParaChat</string>
+            <key>CFBundleExecutable</key>
+            <string>ParaChat</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.parachat.desktop</string>
+            <key>CFBundleName</key>
+            <string>ParaChat</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$APP/Contents/Info.plist"
+          # Ad-hoc sign (no Developer ID in CI). Locally built copies run
+          # fine; distributing outside the downloading machine needs
+          # notarization with a paid Apple developer account.
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --keepParent "$APP" build-apple/ParaChat-macOS.zip
+          ls -lh build-apple/ParaChat-macOS.zip
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParaChat-macOS
+          path: build-apple/ParaChat-macOS.zip
+
+  ios-ipa:
+    name: iOS .ipa (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: xcodegen generate
+
+      - name: Build iOS app (unsigned, device target)
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project ParaChatMobile.xcodeproj \
+            -scheme ParaChatMobile \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY=""
+
+      - name: Package unsigned .ipa
+        working-directory: mobile/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find build-dd/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$APP"
+          echo "Packaging $APP"
+          rm -rf Payload ParaChat-ios-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry ParaChat-ios-unsigned.ipa Payload
+          ls -lh ParaChat-ios-unsigned.ipa
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParaChat-iOS
+          path: mobile/ios/ParaChat-ios-unsigned.ipa

@@ -21,9 +21,13 @@ Build status:
   The Gradle wrapper is a real generated wrapper; the vendored
   `gradle-*/` distributions and `jdk17/` in that directory are local
   tooling only, git-ignored, and not needed by the wrapper.
-- **iOS:** source-only. There is no Xcode project in this repository and
-  iOS cannot be built on Windows; the Swift sources are patched to match
-  the Android stub's behavior but are uncompiled here.
+- **iOS:** source-only locally (no Xcode project is committed and iOS
+  cannot be built on Windows), but CI builds it: the **Build Apple**
+  workflow (`.github/workflows/build-apple.yml`) generates the Xcode
+  project with XcodeGen from `mobile/ios/project.yml` on a macOS runner
+  and packages an unsigned `.ipa`. The Swift sources are patched to match
+  the Android stub's behavior; signing/notarization for real distribution
+  still needs your own Apple developer identity.
 
 The supported ParaChat clients with real multi-device linking are the Rust
 desktop GUI and CLI in `crates/parachat-gui` and `crates/parachat-client`.
