@@ -4,13 +4,15 @@ use anyhow::{bail, Context};
 use parachat_crypto::bundle::BundleInput;
 use parachat_crypto::{
     aead, build_account_bundle, device_ed_from_seed, device_x_from_seed, ed_public,
-    master_from_seed, megolm, olm, sas, seal, sign, verify_bundle, EpochChain,
+    master_from_seed, megolm, merge_bundles, olm, sas, seal, sign, verify_bundle,
+    verify_bundle_signatures, EpochChain,
 };
 use parachat_proto::pad::{bucket_len, pad};
 use parachat_proto::{
     account_id_from_master, current_epoch, device_id_from_ed25519, epoch_of, from_cbor, now_unix,
-    AccountBundle, AccountId, DeviceBundle, FileMeta, GroupId, GroupInner, Key32, MailboxId, MsgId,
-    Payload, PayloadKind, RegisterRequest, SealedInner, Sig64, Tier, PROTOCOL_VERSION,
+    to_cbor, AccountBundle, AccountId, DeviceBundle, DeviceId, DeviceInfo, FileMeta, GroupId,
+    GroupInner, Key32, MailboxId, MsgId, Payload, PayloadKind, RegisterDeviceRequest,
+    RegisterRequest, SealedInner, Sig64, Tier, PROTOCOL_VERSION,
 };
 use rand::RngCore;
 use std::path::Path;
@@ -205,9 +207,318 @@ pub async fn restore_from_recovery(
     Ok(client)
 }
 
+/// Everything a new device needs to join this account, minus anything that
+/// belongs to this device alone. It is encrypted under a fresh one-time link
+/// key (see [`export_device_link`]); without that key the code is opaque, and
+/// the key is never stored. History and Olm sessions are deliberately not
+/// transferred: sessions are per-device-pair, and the new device receives
+/// its own copies of messages from now on.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DeviceLinkPayload {
+    pub v: u8,
+    pub account: AccountId,
+    pub master_pub: Key32,
+    pub master_secret: [u8; 32],
+    pub contacts: Vec<Contact>,
+    pub groups: Vec<Group>,
+    pub inbound_groups: std::collections::BTreeMap<String, Vec<u8>>,
+    pub epoch_seed: Key32,
+    pub epoch: u32,
+    /// The account's shared recovery key. Every linked device holds the
+    /// master secret via the link code anyway, so this adds no privilege;
+    /// sharing it keeps the UID+key restore path valid whichever device
+    /// published the recovery blob last.
+    pub recovery_key: Key32,
+}
+
+/// A device-link code plus the one-time key that unlocks it. Both halves are
+/// secrets: the code alone is ciphertext, and the key alone decrypts nothing.
+pub struct ExportedDeviceLink {
+    pub code: String,
+    pub key: String,
+}
+
+const LINK_AAD: &[u8] = b"ParaChat-device-link-v1";
+const LINK_PREFIX: &str = "PCL1-";
+
+/// Create a one-time link code for another device/profile of this account.
+/// The linked device gets fresh device keys, its own mailbox and its own
+/// relay credential (registered with a master-signed request), keeps this
+/// account's verified contacts and group keys, and can be revoked later
+/// without touching this device.
+pub fn export_device_link(client: &Client) -> anyhow::Result<ExportedDeviceLink> {
+    // Contact device snapshots keep their identity keys (needed to
+    // authenticate senders) but drop one-time keys: those are single-use,
+    // mostly consumed already, and the sender fetches a fresh bundle
+    // before sending anyway.
+    let contacts: Vec<Contact> = client
+        .state
+        .contacts
+        .values()
+        .cloned()
+        .map(|mut contact| {
+            for device in &mut contact.devices {
+                device.one_time_keys.clear();
+            }
+            contact
+        })
+        .collect();
+    // Outbound Megolm pickles must never be shared between devices (both
+    // would encrypt with the same ratchet counter); a linked device starts
+    // its own outbound session when it first sends to a group.
+    let groups: Vec<Group> = client
+        .state
+        .groups
+        .values()
+        .cloned()
+        .map(|mut group| {
+            group.outbound = None;
+            group
+        })
+        .collect();
+    let payload = DeviceLinkPayload {
+        v: PROTOCOL_VERSION,
+        account: client.state.account,
+        master_pub: client.state.master_pub,
+        master_secret: client.state.master_secret,
+        contacts,
+        groups,
+        inbound_groups: client.state.inbound_groups.clone(),
+        epoch_seed: client.state.epoch_seed,
+        epoch: client.state.epoch,
+        recovery_key: client.state.recovery_key,
+    };
+    let plaintext = to_cbor(&payload)?;
+    let key = random_32();
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ciphertext = aead::encrypt(&key, &nonce, LINK_AAD, &plaintext)
+        .map_err(|e| anyhow::anyhow!("link encryption failed: {e}"))?;
+    let mut blob = Vec::with_capacity(nonce.len() + ciphertext.len());
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    Ok(ExportedDeviceLink {
+        code: format!("{LINK_PREFIX}{}", hex::encode(blob)),
+        key: hex::encode(key),
+    })
+}
+
+/// Join this account on a new device/profile from a link code exported by an
+/// existing device. Registers a fresh device credential with the relay
+/// (proved with the master key in the payload), then publishes a merged
+/// account bundle that includes both devices. Does not touch the existing
+/// devices or overwrite the account recovery backup.
+pub async fn import_device_link(
+    data_dir: &Path,
+    profile: &str,
+    code: &str,
+    link_key_hex: &str,
+    relay_url: &str,
+    new_pin: Vec<u8>,
+) -> anyhow::Result<Client> {
+    if crate::state::state_path(data_dir, profile)?.exists() {
+        bail!("profile '{profile}' already exists; choose another profile name");
+    }
+    let code = code.trim();
+    if code.starts_with("MSK-") {
+        bail!(
+            "that is an old plaintext multi-session key; generate a new PCL1 device link code \
+             from an existing device instead (the old format was never registered with the relay)"
+        );
+    }
+    let blob_hex = code
+        .strip_prefix(LINK_PREFIX)
+        .context("device link code must start with PCL1-")?;
+    let blob = hex::decode(blob_hex).context("invalid device link code encoding")?;
+    if blob.len() < 24 + 16 {
+        bail!("device link code is too short");
+    }
+    let key_bytes =
+        hex::decode(link_key_hex.trim()).context("link key must be 64 hex characters")?;
+    if key_bytes.len() != 32 {
+        bail!("link key must be 64 hex characters");
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&key_bytes);
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&blob[..24]);
+    let plaintext = aead::decrypt(&key, &nonce, LINK_AAD, &blob[24..])
+        .map_err(|_| anyhow::anyhow!("link key is wrong or the code is corrupt"))?;
+    let payload: DeviceLinkPayload = from_cbor(&plaintext).context("decode device link payload")?;
+    if payload.v != PROTOCOL_VERSION {
+        bail!("unsupported device link version {}", payload.v);
+    }
+    let master = master_from_seed(&payload.master_secret);
+    let master_pub = ed_public(&master);
+    if master_pub != payload.master_pub
+        || account_id_from_master(master_pub.as_bytes()) != payload.account
+    {
+        bail!("device link payload does not match its account UID");
+    }
+
+    let relay = Relay::new(relay_url.to_string());
+    relay.health().await.context("relay is not reachable")?;
+
+    // Fresh device keys and credential for this device only.
+    let device_ed_secret = random_32();
+    let device_x_secret = random_32();
+    let device_ed = device_ed_from_seed(&device_ed_secret);
+    let device_ed_pub = ed_public(&device_ed);
+    let device_id = device_id_from_ed25519(device_ed_pub.as_bytes());
+    let mailbox = MailboxId::random();
+    let auth_token_bytes = random_32();
+    let auth_token = hex::encode(auth_token_bytes);
+    let auth_hash = parachat_proto::auth_hash(&auth_token_bytes);
+
+    let challenge = relay.get_pow("register").await?;
+    let solution = relay.solve(&challenge).await?;
+    let mut request = RegisterDeviceRequest {
+        v: PROTOCOL_VERSION,
+        account: payload.account,
+        master_pub,
+        device_id,
+        device_ed25519: device_ed_pub,
+        mailbox,
+        auth_hash,
+        issued_at: now_unix(),
+        sig: Sig64::zero(),
+        pow: solution,
+    };
+    let tbs = request.tbs()?;
+    request.sig = sign(&master, &tbs);
+    let registered = relay.register_device(&request).await?;
+
+    let olm_account = olm::new_account();
+    let olm_bytes = olm::account_to_pickle_bytes(&olm_account)?;
+    let mut state = State::new(
+        profile.to_string(),
+        relay_url.trim_end_matches('/').to_string(),
+        registered.tier,
+        payload.account,
+        master_pub,
+        payload.master_secret,
+        device_ed_secret,
+        device_x_secret,
+        device_id,
+        mailbox,
+        auth_token,
+        olm_bytes,
+    );
+    state.contacts = payload
+        .contacts
+        .into_iter()
+        .map(|contact| (contact.account, contact))
+        .collect();
+    state.groups = payload
+        .groups
+        .into_iter()
+        .map(|mut group| {
+            group.outbound = None;
+            (group.id, group)
+        })
+        .collect();
+    state.inbound_groups = payload.inbound_groups;
+    state.epoch_seed = payload.epoch_seed;
+    // A source device with a clock ahead of ours must not wedge the chain.
+    state.epoch = payload.epoch.min(current_epoch());
+    state.recovery_key = payload.recovery_key;
+
+    let mut client = Client::create(state, data_dir, new_pin)?;
+    refresh_bundle(&mut client).await?;
+    client.save()?;
+    Ok(client)
+}
+
+/// Refresh the locally stored storage tier from the relay. The server-side
+/// tier is authoritative (clients cannot choose Premium); without this the
+/// profile would keep showing Standard after an operator upgrade.
+pub async fn refresh_tier(client: &mut Client) -> anyhow::Result<Tier> {
+    let me = client.relay.me(&client.state.auth_token).await?;
+    if me.account != client.state.account {
+        bail!("relay reports a different account for this credential");
+    }
+    client.state.tier = me.tier;
+    client.save()?;
+    Ok(me.tier)
+}
+
+/// Devices registered for this account on the relay.
+pub async fn list_devices(client: &Client) -> anyhow::Result<Vec<DeviceInfo>> {
+    Ok(client
+        .relay
+        .list_devices(&client.state.auth_token)
+        .await?
+        .devices)
+}
+
+/// Revoke another linked device of this account (e.g. a lost phone). The
+/// device's credential stops working immediately and its queued envelopes
+/// are dropped. This device cannot revoke itself.
+pub async fn unlink_device(client: &mut Client, device_id: &DeviceId) -> anyhow::Result<()> {
+    if *device_id == client.state.device_id {
+        bail!("refusing to unlink this device from itself; delete its profile locally instead");
+    }
+    client
+        .relay
+        .delete_device(&client.state.auth_token, device_id)
+        .await?;
+    // Republish without the removed device's record.
+    refresh_bundle(client).await?;
+    client.save()?;
+    Ok(())
+}
+
+/// Fetch this account's currently published bundle, signature-verified
+/// against our pinned master key but without the epoch freshness filter
+/// (offline linked devices are still listed). `None` when the relay has no
+/// bundle yet or the stored one does not verify.
+async fn fetch_existing_bundle(client: &Client) -> Option<AccountBundle> {
+    match client.relay.get_bundle(&client.state.account).await {
+        Ok(bytes) => match from_cbor::<AccountBundle>(&bytes) {
+            Ok(bundle) => {
+                match verify_bundle_signatures(&bundle, now_unix(), Some(&client.state.master_pub))
+                {
+                    Ok(_) => Some(bundle),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "stored account bundle does not verify; merging from scratch");
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "stored account bundle does not decode; merging from scratch");
+                None
+            }
+        },
+        Err(ApiError::Status { status: 404, .. }) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not fetch existing bundle; merging from scratch");
+            None
+        }
+    }
+}
+
+/// Our own published device records (signatures verified, any epoch age).
+/// Lets receiving authenticate self-sync copies from our other devices
+/// instead of trusting the sender claim inside the envelope.
+pub async fn fetch_own_devices(client: &mut Client) -> anyhow::Result<Vec<DeviceBundle>> {
+    let bytes = client.relay.get_bundle(&client.state.account).await?;
+    let bundle: AccountBundle = from_cbor(&bytes).context("decode own bundle")?;
+    let verified = verify_bundle_signatures(&bundle, now_unix(), Some(&client.state.master_pub))
+        .map_err(|e| anyhow::anyhow!("own bundle verification failed: {e}"))?;
+    client.own_devices = verified.devices.clone();
+    Ok(verified.devices)
+}
+
 /// Advance the epoch chain, publish fresh one-time keys, and upload a signed
 /// bundle. This is called before sending and receiving so the hourly epoch and
 /// prekey pool stay fresh.
+///
+/// The published bundle always *merges* this device's fresh record into the
+/// bundle already on the relay, instead of replacing it. Publishing only
+/// ourselves would erase every other linked device from the account bundle
+/// and senders would stop delivering to them. Records for devices the relay
+/// no longer has registered (unlinked) are dropped.
 pub async fn refresh_bundle(client: &mut Client) -> anyhow::Result<()> {
     let skipped = client.state.advance_epoch()?;
     client.epoch_skipped = skipped;
@@ -228,7 +539,7 @@ pub async fn refresh_bundle(client: &mut Client) -> anyhow::Result<()> {
     }
 
     let epoch = EpochChain::from_parts(client.state.epoch_seed, client.state.epoch);
-    let bundle = build_account_bundle(BundleInput {
+    let own_bundle = build_account_bundle(BundleInput {
         master: &master,
         device_ed: &device_ed,
         device_x: &device_x,
@@ -238,12 +549,37 @@ pub async fn refresh_bundle(client: &mut Client) -> anyhow::Result<()> {
         epoch: &epoch,
         now: now_unix(),
     })?;
-    let bytes = bundle.encode()?;
-    client
-        .relay
-        .put_bundle(&client.state.account, &client.state.auth_token, &bytes)
-        .await?;
-    Ok(())
+
+    // Two attempts: if another of our devices publishes between our fetch
+    // and our put, the relay rejects a bundle that would erase it, and the
+    // retry merges the newer record instead.
+    let mut last_err = None;
+    for _attempt in 0..2 {
+        let mut existing = fetch_existing_bundle(client).await;
+        if let Some(bundle) = existing.as_mut() {
+            if let Ok(registered) = client.relay.list_devices(&client.state.auth_token).await {
+                if !registered.devices.is_empty() {
+                    let known: std::collections::BTreeSet<DeviceId> =
+                        registered.devices.iter().map(|d| d.device_id).collect();
+                    bundle.devices.retain(|d| known.contains(&d.device_id));
+                }
+            }
+        }
+        let merged = merge_bundles(&master, existing, own_bundle.clone())?;
+        let bytes = merged.encode()?;
+        match client
+            .relay
+            .put_bundle(&client.state.account, &client.state.auth_token, &bytes)
+            .await
+        {
+            Ok(()) => {
+                client.own_devices = merged.devices;
+                return Ok(());
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.expect("loop runs at least once").into())
 }
 
 pub async fn fetch_contact_bundle(
@@ -613,6 +949,20 @@ async fn send_payload_to_contact(
     contact: &Contact,
     payload: &Payload,
 ) -> anyhow::Result<usize> {
+    send_payload_to_contact_inner(client, contact, payload, true).await
+}
+
+/// Send one payload to every fresh device of a contact. With `self_sync`,
+/// also deliver a copy to this account's other linked devices so they share
+/// the conversation. Group fan-out passes `false` per member and syncs to
+/// our own devices once for the whole payload, so linked devices do not
+/// receive duplicate copies.
+async fn send_payload_to_contact_inner(
+    client: &mut Client,
+    contact: &Contact,
+    payload: &Payload,
+    self_sync: bool,
+) -> anyhow::Result<usize> {
     // Always fetch a fresh bundle: one-time keys are single-use and the relay
     // may have replaced the bundle since our last fetch.
     let account = contact.account;
@@ -628,7 +978,48 @@ async fn send_payload_to_contact(
         send_payload_to_device(client, &account, &device, payload).await?;
         sent += 1;
     }
+
+    if self_sync && account != client.state.account {
+        send_payload_to_own_devices(client, payload).await;
+    }
+
     Ok(sent)
+}
+
+/// Best-effort carbon copies to this account's other fresh devices. Failures
+/// are logged, not propagated: the primary recipients already have their
+/// copies, and failing the whole send would invite a duplicate retry.
+async fn send_payload_to_own_devices(client: &mut Client, payload: &Payload) -> usize {
+    let my_account = client.state.account;
+    let devices = match fetch_own_devices_fresh(client).await {
+        Ok(devices) => devices,
+        Err(err) => {
+            tracing::warn!(error = %err, "self-sync: could not fetch own bundle");
+            return 0;
+        }
+    };
+    let mut sent = 0;
+    for device in devices {
+        if device.device_id == client.state.device_id {
+            continue;
+        }
+        match send_payload_to_device(client, &my_account, &device, payload).await {
+            Ok(()) => sent += 1,
+            Err(err) => {
+                tracing::warn!(error = %err, device = %device.device_id, "self-sync copy failed")
+            }
+        }
+    }
+    sent
+}
+
+/// Our own fresh device records (strict epoch-filtered bundle).
+async fn fetch_own_devices_fresh(client: &mut Client) -> anyhow::Result<Vec<DeviceBundle>> {
+    let bytes = client.relay.get_bundle(&client.state.account).await?;
+    let bundle: AccountBundle = from_cbor(&bytes).context("decode own bundle")?;
+    let verified = verify_bundle(&bundle, now_unix(), Some(&client.state.master_pub))
+        .map_err(|e| anyhow::anyhow!("own bundle verification failed: {e}"))?;
+    Ok(verified.devices)
 }
 
 async fn send_payload_to_device(
@@ -777,6 +1168,16 @@ async fn share_session(client: &mut Client, group_id: &GroupId) -> anyhow::Resul
     let outbound = megolm::new_outbound_session();
     let session_id = outbound.session_id();
     let session_key = megolm::session_key_base64(&outbound);
+    // Keep the inbound counterpart locally too: this device may receive
+    // copies of its own group messages (self-sync to a linked device is
+    // sent by this device, but other members can also send into a session
+    // this device started), and a linked device exported later inherits
+    // the inbound session so it can decrypt this device's group messages.
+    let inbound = megolm::inbound_from_key(&session_key)?;
+    client.state.inbound_groups.insert(
+        session_id.clone(),
+        megolm::inbound_to_pickle_bytes(&inbound)?,
+    );
     if let Some(group) = client.state.groups.get_mut(group_id) {
         group.outbound = Some(megolm::outbound_to_pickle_bytes(&outbound)?);
     }
@@ -805,11 +1206,14 @@ async fn share_session(client: &mut Client, group_id: &GroupId) -> anyhow::Resul
             notes.push(format!("{member}: UNVERIFIED, key not delivered (locked)"));
             continue;
         }
-        match send_payload_to_contact(client, &contact, &payload).await {
+        match send_payload_to_contact_inner(client, &contact, &payload, false).await {
             Ok(devices) => notes.push(format!("{member}: key delivered to {devices} device(s)")),
             Err(err) => notes.push(format!("{member}: delivery failed: {err}")),
         }
     }
+
+    // Our other linked devices also need this group key.
+    send_payload_to_own_devices(client, &payload).await;
 
     if let Some(group) = client.state.groups.get_mut(group_id) {
         group.outbound = Some(megolm::outbound_to_pickle_bytes(&outbound)?);
@@ -895,8 +1299,9 @@ pub async fn group_send(
         if !contact.verified {
             continue;
         }
-        sent += send_payload_to_contact(client, &contact, &payload).await?;
+        sent += send_payload_to_contact_inner(client, &contact, &payload, false).await?;
     }
+    send_payload_to_own_devices(client, &payload).await;
     client.state.history.push(HistoryEntry {
         at: now_unix(),
         from: client.state.account,
@@ -988,8 +1393,9 @@ pub async fn group_send_file(
         if !contact.verified {
             continue;
         }
-        sent += send_payload_to_contact(client, &contact, &payload).await?;
+        sent += send_payload_to_contact_inner(client, &contact, &payload, false).await?;
     }
+    send_payload_to_own_devices(client, &payload).await;
     let text = if caption.trim().is_empty() {
         file.name.clone()
     } else {
@@ -1129,10 +1535,13 @@ pub async fn recv(client: &mut Client) -> anyhow::Result<Received> {
     if let Err(err) = refresh_bundle(client).await {
         tracing::warn!(error = %err, "bundle refresh failed");
     }
+    // Authenticate self-sync copies against our published device records.
+    if let Err(err) = fetch_own_devices(client).await {
+        tracing::warn!(error = %err, "could not fetch own bundle for self-sync authentication");
+    }
     let inbox = client.relay.inbox(&client.state.auth_token).await?;
     let mut to_ack = Vec::new();
     let mut messages = Vec::new();
-    let mut locked = 0usize;
     let mut invalid = 0usize;
 
     for item in inbox.items {
@@ -1164,7 +1573,6 @@ pub async fn recv(client: &mut Client) -> anyhow::Result<Received> {
                 to_ack.push(item.msg_id);
             }
             Outcome::LockedSealed { hint, reason } => {
-                locked += 1;
                 messages.push(format!(
                     "LOCKED message {} from {}: {reason}",
                     item.msg_id, hint
@@ -1182,7 +1590,6 @@ pub async fn recv(client: &mut Client) -> anyhow::Result<Received> {
                 payload,
                 reason,
             } => {
-                locked += 1;
                 messages.push(format!(
                     "LOCKED message {} from {}: {reason}",
                     item.msg_id, sender
@@ -1207,8 +1614,34 @@ pub async fn recv(client: &mut Client) -> anyhow::Result<Received> {
         client.state.seen.insert(item.msg_id);
     }
 
-    // A group key may have arrived after a group message; retry buffered items.
+    // A sender may have linked a new device since we last fetched their
+    // bundle, leaving their messages locked on a device-key mismatch.
+    // Refresh verified contacts with locked mail, then retry the buffer
+    // (a group key may also have arrived after a group message).
+    let mut hints: Vec<AccountId> = Vec::new();
+    for item in &client.state.pending {
+        if let Pending::Sealed { sender_hint, .. } = item {
+            if sender_hint != &client.state.account
+                && client
+                    .state
+                    .contacts
+                    .get(sender_hint)
+                    .is_some_and(|contact| contact.verified)
+                && !hints.contains(sender_hint)
+            {
+                hints.push(*sender_hint);
+            }
+        }
+    }
+    for hint in hints {
+        if let Err(err) = fetch_contact_bundle(client, &hint, None).await {
+            tracing::warn!(error = %err, contact = %hint, "contact bundle refresh failed");
+        }
+    }
     messages.append(&mut retry_pending(client));
+    // Report what is *still* locked after retries (a group key arriving in
+    // the same inbox may have unlocked messages counted during the loop).
+    let locked = client.state.pending.len();
     if !to_ack.is_empty() {
         client.relay.ack(&client.state.auth_token, to_ack).await?;
     }
@@ -1255,28 +1688,48 @@ fn process_sealed(client: &mut Client, msg_id: MsgId, body: &[u8]) -> Outcome {
     };
     let sender = inner.sender_account;
 
-    let Some(contact) = client.state.contacts.get(&sender).cloned() else {
-        return Outcome::LockedSealed {
-            hint: sender,
-            reason: "unknown sender (not a contact)".into(),
+    if sender == client.state.account {
+        // Self-sync copy from one of our other devices. The claim inside the
+        // envelope is not proof: anyone can seal a message to a published
+        // device key. Only accept it if the claimed device keys exactly
+        // match a record in our own master-signed bundle.
+        if inner.sender_device == client.state.device_id {
+            return Outcome::Invalid("self-sync copy claims to originate from this device".into());
+        }
+        let Some(_device) = client.own_devices.iter().find(|device| {
+            device.device_id == inner.sender_device
+                && device.curve25519 == inner.sender_curve
+                && device.ed25519 == inner.sender_ed
+        }) else {
+            return Outcome::LockedSealed {
+                hint: sender,
+                reason: "own device key does not match our published bundle".into(),
+            };
         };
-    };
-    if !contact.verified {
-        return Outcome::LockedSealed {
-            hint: sender,
-            reason: "sender is not verified".into(),
+    } else {
+        let Some(contact) = client.state.contacts.get(&sender).cloned() else {
+            return Outcome::LockedSealed {
+                hint: sender,
+                reason: "unknown sender (not a contact)".into(),
+            };
+        };
+        if !contact.verified {
+            return Outcome::LockedSealed {
+                hint: sender,
+                reason: "sender is not verified".into(),
+            };
+        }
+        let Some(_device) = contact.devices.iter().find(|device| {
+            device.device_id == inner.sender_device
+                && device.curve25519 == inner.sender_curve
+                && device.ed25519 == inner.sender_ed
+        }) else {
+            return Outcome::LockedSealed {
+                hint: sender,
+                reason: "sender device key does not match the verified bundle".into(),
+            };
         };
     }
-    let Some(_device) = contact.devices.iter().find(|device| {
-        device.device_id == inner.sender_device
-            && device.curve25519 == inner.sender_curve
-            && device.ed25519 == inner.sender_ed
-    }) else {
-        return Outcome::LockedSealed {
-            hint: sender,
-            reason: "sender device key does not match the verified bundle".into(),
-        };
-    };
 
     let message = match olm::message_from_parts(inner.olm_type, &inner.olm) {
         Ok(message) => message,
@@ -1593,12 +2046,13 @@ fn retry_pending(client: &mut Client) -> Vec<String> {
                 at,
                 sender_hint,
             } => {
-                let verified = client
-                    .state
-                    .contacts
-                    .get(&sender_hint)
-                    .map(|contact| contact.verified)
-                    .unwrap_or(false);
+                let verified = sender_hint == client.state.account
+                    || client
+                        .state
+                        .contacts
+                        .get(&sender_hint)
+                        .map(|contact| contact.verified)
+                        .unwrap_or(false);
                 if !verified {
                     keep.push(Pending::Sealed {
                         msg_id,
@@ -1611,19 +2065,21 @@ fn retry_pending(client: &mut Client) -> Vec<String> {
                 match process_sealed(client, msg_id, &body) {
                     Outcome::Messages(mut new) => lines.append(&mut new),
                     Outcome::Info(line) => lines.push(line),
-                    Outcome::LockedSealed { hint, reason } => {
+                    Outcome::LockedSealed { hint, .. } => {
                         keep.push(Pending::Sealed {
                             msg_id,
                             body,
                             at,
                             sender_hint: hint,
                         });
-                        lines.push(format!("LOCKED message {msg_id}: {reason}"));
+                        // Still locked: stay quiet. The first LOCKED notice
+                        // was shown when the message arrived; repeating it
+                        // on every poll would spam the log.
                     }
                     Outcome::LockedPayload {
                         sender,
                         payload,
-                        reason,
+                        reason: _,
                     } => {
                         keep.push(Pending::Payload {
                             msg_id,
@@ -1631,7 +2087,9 @@ fn retry_pending(client: &mut Client) -> Vec<String> {
                             payload,
                             at,
                         });
-                        lines.push(format!("LOCKED message {msg_id}: {reason}"));
+                        // Still locked: stay quiet. The first LOCKED notice
+                        // was shown when the message arrived; repeating it
+                        // on every poll would spam the log.
                     }
                     Outcome::Invalid(reason) => {
                         lines.push(format!("REJECTED buffered message {msg_id}: {reason}"));
@@ -1649,7 +2107,7 @@ fn retry_pending(client: &mut Client) -> Vec<String> {
                 Outcome::LockedPayload {
                     sender,
                     payload,
-                    reason,
+                    reason: _,
                 } => {
                     keep.push(Pending::Payload {
                         msg_id,
@@ -1657,10 +2115,10 @@ fn retry_pending(client: &mut Client) -> Vec<String> {
                         payload,
                         at,
                     });
-                    lines.push(format!("LOCKED message {msg_id}: {reason}"));
+                    // Still locked: stay quiet (see above).
                 }
-                Outcome::LockedSealed { hint, reason } => {
-                    lines.push(format!("LOCKED message {msg_id} from {hint}: {reason}"));
+                Outcome::LockedSealed { .. } => {
+                    // Payload retries cannot produce this; stay quiet.
                 }
                 Outcome::Invalid(reason) => {
                     lines.push(format!("REJECTED buffered message {msg_id}: {reason}"));

@@ -10,14 +10,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use parachat_crypto::verify_bundle;
+use parachat_crypto::verify_bundle_signatures;
 use parachat_proto::bundle::AccountBundle;
 use parachat_proto::pow::{self, PowSolution};
 use parachat_proto::{
     from_cbor, now_unix, AccountId, AckRequest, AdminAccountsResponse, AdminLoginRequest,
     AdminSessionResponse, AdminStatusResponse, AdminTierRequest, AdminTierResponse,
-    DepositResponse, HealthResponse, Hex16, InboxResponse, MailboxId, MsgId, PowRequest,
-    RegisterRequest, ServerInfoResponse, Tier, UploadAttachmentResponse,
+    DepositResponse, DeviceId, DevicesResponse, HealthResponse, Hex16, InboxResponse, MailboxId,
+    MeResponse, MsgId, PowRequest, RegisterDeviceRequest, RegisterDeviceResponse, RegisterRequest,
+    ServerInfoResponse, Tier, UploadAttachmentResponse,
 };
 use sqlx::Row;
 use std::net::SocketAddr;
@@ -32,6 +33,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/pow", post(pow_challenge))
         .route("/v1/register", post(register))
+        .route("/v1/register-device", post(register_device))
+        .route("/v1/devices", get(list_devices))
+        .route("/v1/me", get(me))
+        .route(
+            "/v1/device/:device_id",
+            axum::routing::delete(delete_device),
+        )
         .route("/v1/bundle/:account", put(put_bundle).get(get_bundle))
         .route("/v1/deposit", post(deposit))
         .route("/v1/inbox", get(inbox))
@@ -214,6 +222,226 @@ async fn register(
     }
 }
 
+/// Link an additional device to an existing account. Possession of the
+/// master key is proven by signature (and a registration PoW); the relay
+/// then issues the new device its own credential row. The account's tier is
+/// returned so the linked profile starts with the right limits.
+async fn register_device(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<RegisterDeviceResponse>, ApiError> {
+    if !state.limiter.check_per_hour(
+        &format!("register:{}", client_ip(&state, &headers, addr)),
+        state.config.rate.register_per_hour,
+    ) {
+        return Err(ApiError::rate_limited());
+    }
+    let bytes = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| ApiError::bad_request("invalid body"))?;
+    let request: RegisterDeviceRequest =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid json"))?;
+    request
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let now = now_unix();
+    if request.issued_at.abs_diff(now) > 300 {
+        return Err(ApiError::bad_request(
+            "device registration timestamp outside window",
+        ));
+    }
+    if !pow::verify_solution(
+        &state.pow_secret,
+        "register",
+        &request.pow,
+        state.config.pow_difficulty,
+        now,
+    ) {
+        return Err(ApiError::forbidden("invalid proof of work"));
+    }
+    let tbs = request
+        .tbs()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if !parachat_crypto::verify(&request.master_pub, &tbs, &request.sig) {
+        return Err(ApiError::forbidden("invalid master signature"));
+    }
+
+    let row = sqlx::query("SELECT master_pub, tier FROM accounts WHERE account = ?")
+        .bind(request.account.to_hex())
+        .fetch_optional(&state.db)
+        .await?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found());
+    };
+    let stored_master: String = row.try_get("master_pub")?;
+    if stored_master != request.master_pub.to_hex() {
+        return Err(ApiError::forbidden(
+            "master key does not match this account",
+        ));
+    }
+    let tier: Tier = row
+        .try_get::<String, _>("tier")?
+        .parse()
+        .map_err(|_| ApiError::internal())?;
+
+    // The new mailbox/token must not collide with any primary account or
+    // any already-linked device.
+    let mailbox_taken: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE mailbox = ? UNION ALL SELECT 1 FROM devices WHERE mailbox = ?)",
+    )
+    .bind(request.mailbox.to_hex())
+    .bind(request.mailbox.to_hex())
+    .fetch_one(&state.db)
+    .await?
+        != 0;
+    let token_taken: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE auth_hash = ? UNION ALL SELECT 1 FROM devices WHERE auth_hash = ?)",
+    )
+    .bind(request.auth_hash.to_hex())
+    .bind(request.auth_hash.to_hex())
+    .fetch_one(&state.db)
+    .await?
+        != 0;
+    if mailbox_taken || token_taken {
+        return Err(ApiError::conflict(
+            "device mailbox or token already registered",
+        ));
+    }
+
+    db::insert_device(
+        &state.db,
+        &request.account,
+        &request.device_id,
+        &request.device_ed25519,
+        &request.mailbox,
+        &request.auth_hash,
+        now,
+    )
+    .await?;
+    Ok(Json(RegisterDeviceResponse {
+        registered: true,
+        tier,
+    }))
+}
+
+/// The authenticated account's server-side tier. Clients refresh their
+/// locally stored tier from here (registration always starts Standard, and
+/// only the relay operator can upgrade an account afterwards).
+async fn me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<MeResponse>, ApiError> {
+    let auth = authenticate(&state, &headers).await?;
+    Ok(Json(MeResponse {
+        account: auth.account,
+        tier: auth.tier,
+    }))
+}
+
+async fn list_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<DevicesResponse>, ApiError> {
+    let auth = authenticate(&state, &headers).await?;
+    if !state.limiter.check_per_min(
+        &format!("devices:{}", auth.account.to_hex()),
+        state.config.rate.fetch_per_min,
+    ) {
+        return Err(ApiError::rate_limited());
+    }
+    let mut devices = db::list_devices(&state.db, &auth.account).await?;
+    // Legacy primary devices that have no `devices` row yet (no bundle
+    // published since the upgrade) still appear via their published record.
+    if !devices.iter().any(|d| d.mailbox == auth.account_mailbox) {
+        let row = sqlx::query("SELECT bundle FROM accounts WHERE account = ?")
+            .bind(auth.account.to_hex())
+            .fetch_optional(&state.db)
+            .await?;
+        if let Some(row) = row {
+            if let Ok(Some(bytes)) = row.try_get::<Option<Vec<u8>>, _>("bundle") {
+                if let Ok(bundle) = from_cbor::<AccountBundle>(&bytes) {
+                    if let Some(primary) = bundle
+                        .devices
+                        .iter()
+                        .find(|d| d.mailbox == auth.account_mailbox)
+                    {
+                        devices.push(parachat_proto::DeviceInfo {
+                            device_id: primary.device_id,
+                            mailbox: primary.mailbox,
+                            created_at: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(DevicesResponse { devices }))
+}
+
+/// Revoke one linked device. Any credential of the same account may do this
+/// (e.g. revoking a lost phone from the desktop). Queued envelopes for the
+/// removed mailbox are dropped with it.
+async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let device_id: DeviceId = device_id
+        .parse()
+        .map_err(|_| ApiError::bad_request("invalid device id"))?;
+    let auth = authenticate(&state, &headers).await?;
+
+    // The primary device of a pre-upgrade account may only exist inside its
+    // published bundle; resolve it so it can be revoked too.
+    let mut target_mailbox = auth.account_mailbox;
+    let mut is_primary = false;
+    if auth.device_id == Some(device_id) {
+        target_mailbox = auth.mailbox;
+        is_primary = target_mailbox == auth.account_mailbox;
+    } else {
+        let row = sqlx::query("SELECT bundle FROM accounts WHERE account = ?")
+            .bind(auth.account.to_hex())
+            .fetch_optional(&state.db)
+            .await?;
+        if let Some(row) = row {
+            if let Ok(Some(bytes)) = row.try_get::<Option<Vec<u8>>, _>("bundle") {
+                if let Ok(bundle) = from_cbor::<AccountBundle>(&bytes) {
+                    if let Some(primary) = bundle.devices.iter().find(|d| d.device_id == device_id)
+                    {
+                        target_mailbox = primary.mailbox;
+                        is_primary = primary.mailbox == auth.account_mailbox;
+                    }
+                }
+            }
+        }
+    }
+
+    let removed = db::delete_device(&state.db, &auth.account, &device_id).await?;
+    if removed.is_none() && !is_primary {
+        return Err(ApiError::not_found());
+    }
+    let mailbox = removed.unwrap_or(target_mailbox);
+    if is_primary && removed.is_none() {
+        // No devices row to rotate through: revoke the legacy primary token.
+        use rand::RngCore;
+        let mut token = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut token);
+        let unknown_hash = parachat_proto::auth_hash(&token).to_hex();
+        sqlx::query("UPDATE accounts SET auth_hash = ? WHERE account = ?")
+            .bind(unknown_hash)
+            .bind(auth.account.to_hex())
+            .execute(&state.db)
+            .await?;
+    }
+    db::delete_mailbox_objects(&state.db, &mailbox).await?;
+    let dir = state.config.blob_root().join(mailbox.to_hex());
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn put_bundle(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -247,22 +475,100 @@ async fn put_bundle(
     if bundle.account != account {
         return Err(ApiError::bad_request("bundle account mismatch"));
     }
-    let verified = verify_bundle(&bundle, now_unix(), None)
+    // Publishing verifies signatures, not epoch freshness: a merged bundle
+    // legitimately carries records for offline linked devices.
+    let verified = verify_bundle_signatures(&bundle, now_unix(), None)
         .map_err(|e| ApiError::bad_request(format!("bundle rejected: {e}")))?;
     if verified.master_pub != auth.master_pub {
         return Err(ApiError::forbidden(
             "bundle master key does not match account",
         ));
     }
-    if bundle.devices.is_empty()
-        || bundle
+    if bundle.devices.is_empty() {
+        return Err(ApiError::bad_request("bundle has no devices"));
+    }
+    // Every device mailbox in the bundle must be a mailbox this relay has
+    // registered for this account: the primary mailbox, or a linked device
+    // whose registered id/key match the record. A client cannot smuggle in
+    // someone else's mailbox or a device nobody linked.
+    // The primary device registers itself the first time it publishes, so
+    // the registered list below is authoritative for every device.
+    for device in &bundle.devices {
+        if device.mailbox == auth.account_mailbox {
+            db::register_primary_device_if_absent(
+                &state.db,
+                &account,
+                &device.device_id,
+                &device.ed25519,
+                &device.mailbox,
+            )
+            .await?;
+        }
+    }
+    let registered = db::list_devices(&state.db, &account).await?;
+    for device in &bundle.devices {
+        if device.mailbox == auth.account_mailbox {
+            if let Some(row) = registered.iter().find(|d| d.device_id == device.device_id) {
+                if row.mailbox != device.mailbox {
+                    return Err(ApiError::forbidden(
+                        "bundle device does not match its registration",
+                    ));
+                }
+            }
+            continue;
+        }
+        match db::device_for_mailbox(&state.db, &device.mailbox).await? {
+            Some((owner, device_id, ed25519))
+                if owner == account
+                    && device_id == device.device_id
+                    && ed25519 == device.ed25519 => {}
+            _ => {
+                return Err(ApiError::forbidden(
+                    "bundle contains an unregistered device mailbox",
+                ))
+            }
+        }
+    }
+    // The publisher must be publishing its own record, under the credential
+    // it authenticated with.
+    let publishes_self = match auth.device_id {
+        Some(device_id) => bundle.devices.iter().any(|d| d.device_id == device_id),
+        None => bundle
             .devices
             .iter()
-            .any(|device| device.mailbox != auth.mailbox)
-    {
-        return Err(ApiError::bad_request(
-            "Day-1 relay requires every device to use the account mailbox",
+            .any(|d| d.mailbox == auth.account_mailbox),
+    };
+    if !publishes_self {
+        return Err(ApiError::forbidden(
+            "bundle does not contain the publishing device",
         ));
+    }
+    // A publish must not silently erase a still-registered device that the
+    // currently stored bundle lists. Unlinked devices are exempt.
+    let existing_row = sqlx::query("SELECT bundle FROM accounts WHERE account = ?")
+        .bind(account.to_hex())
+        .fetch_optional(&state.db)
+        .await?;
+    if let Some(existing_row) = existing_row {
+        if let Ok(Some(bytes)) = existing_row.try_get::<Option<Vec<u8>>, _>("bundle") {
+            if let Ok(existing) = from_cbor::<AccountBundle>(&bytes) {
+                for device in &existing.devices {
+                    let still_registered = registered
+                        .iter()
+                        .any(|d| d.device_id == device.device_id && d.mailbox == device.mailbox);
+                    if still_registered
+                        && !bundle
+                            .devices
+                            .iter()
+                            .any(|d| d.device_id == device.device_id)
+                    {
+                        return Err(ApiError::conflict(
+                            "bundle would erase a linked device; fetch and merge the current bundle first",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     sqlx::query("UPDATE accounts SET bundle = ? WHERE account = ?")
@@ -346,7 +652,7 @@ async fn deposit(
     let Some((account, tier)) = db::account_for_mailbox(&state.db, &mailbox).await? else {
         return Err(ApiError::not_found());
     };
-    let _ = account;
+    let _ = &account;
     let limits = state.config.limits_for(tier);
 
     if let Some(length) = headers
@@ -359,11 +665,9 @@ async fn deposit(
         }
     }
 
-    let used: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size), 0) FROM objects WHERE mailbox = ?")
-            .bind(mailbox.to_hex())
-            .fetch_one(&state.db)
-            .await?;
+    // Quota is per account, summed across every linked device's mailbox,
+    // so linking devices does not multiply the storage allowance.
+    let used = db::mailbox_usage_for_account(&state.db, &account).await? as i64;
     if used < 0 || used as u64 >= limits.quota_bytes {
         return Err(ApiError::too_large("mailbox quota exceeded"));
     }
@@ -372,7 +676,6 @@ async fn deposit(
     let msg_hex = msg_id.to_hex();
     let dir = state.config.blob_root().join(&mailbox_hex);
     tokio::fs::create_dir_all(&dir).await?;
-    let final_path = dir.join(format!("{msg_hex}.bin"));
     let tmp_path = dir.join(format!("{msg_hex}.bin.part"));
 
     let mut file = tokio::fs::File::create(&tmp_path).await?;
@@ -404,11 +707,13 @@ async fn deposit(
         return Err(ApiError::bad_request("empty body"));
     }
 
+    let final_path = dir.join(format!("{msg_hex}.bin"));
     let now = now_unix();
     let expires_at = match limits.retention() {
         Some(ttl) => now.saturating_add(ttl) as i64,
         None => 0,
     };
+
     let insert = sqlx::query(
         r#"
         INSERT INTO objects (mailbox, msg_id, size, created_at, expires_at)

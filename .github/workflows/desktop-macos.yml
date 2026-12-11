@@ -1,0 +1,30 @@
+name: Desktop macOS Build
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop-macos.yml'
+  pull_request:
+    branches: [ "main", "master" ]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop-macos.yml'
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build ParaChat Desktop GUI (macOS)
+      run: cargo build --release -p parachat-gui

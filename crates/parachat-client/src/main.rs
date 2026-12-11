@@ -74,6 +74,11 @@ enum Command {
         #[command(subcommand)]
         command: RecoveryCommand,
     },
+    /// Link/unlink another device or profile of this account.
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
     /// Relay Admin account management (server-side authentication).
     Admin {
         #[command(subcommand)]
@@ -97,6 +102,29 @@ enum RecoveryCommand {
         #[arg(long, default_value = "restored")]
         profile: String,
     },
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    /// Generate a one-time PCL1 link code + key for a new device/profile.
+    Export,
+    /// Link this (new) profile as a device of the account in a link code.
+    Import {
+        /// Link code text, or a file containing it.
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        code_file: Option<PathBuf>,
+        /// 64 hex character one-time link key.
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// List devices registered for this account on the relay.
+    List,
+    /// Revoke another linked device (e.g. a lost phone) by device id.
+    Unlink { device_id: parachat_proto::DeviceId },
 }
 
 #[derive(Subcommand)]
@@ -265,7 +293,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("The passphrase is never stored; losing it loses this identity.");
         }
         Command::Whoami => {
-            let client = open(&cli)?;
+            let mut client = open(&cli)?;
+            // Best effort: whoami should still work offline.
+            let _ = app::refresh_tier(&mut client).await;
             let tiers = client
                 .relay
                 .info()
@@ -511,6 +541,82 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     .map(|info| info.tiers_enabled)
                     .unwrap_or(false);
                 print_identity(&client, tiers);
+            }
+        },
+        Command::Device { command } => match command {
+            DeviceCommand::Export => {
+                let client = open(&cli)?;
+                let exported = app::export_device_link(&client)?;
+                println!("Device link code (paste on the new device):");
+                println!("{}", exported.code);
+                println!();
+                println!("Link key (enter on the new device; treat both as secrets):");
+                println!("{}", exported.key);
+                println!();
+                println!(
+                    "Generate a fresh pair per device, and destroy both after linking. \
+                     The new device gets its own mailbox/credential and your verified \
+                     contacts; it does not overwrite the recovery backup."
+                );
+            }
+            DeviceCommand::Import {
+                code,
+                code_file,
+                key,
+                server,
+            } => {
+                let code = match (code, code_file) {
+                    (Some(code), None) => code.clone(),
+                    (None, Some(path)) => std::fs::read_to_string(path)
+                        .with_context(|| format!("read link code file {}", path.display()))?,
+                    (Some(_), Some(_)) => {
+                        bail!("pass only one of --code or --code-file")
+                    }
+                    (None, None) => bail!("pass --code or --code-file with the PCL1 link code"),
+                };
+                let server = server.clone().unwrap_or_else(paths::default_relay);
+                let pin = passphrase(true).context("read new PIN")?;
+                let client = app::import_device_link(
+                    &cli.data_dir(),
+                    &cli.profile,
+                    &code,
+                    key,
+                    &server,
+                    pin,
+                )
+                .await?;
+                println!("linked profile '{}' as a new device.", cli.profile);
+                let tiers = client
+                    .relay
+                    .info()
+                    .await
+                    .map(|info| info.tiers_enabled)
+                    .unwrap_or(false);
+                print_identity(&client, tiers);
+                println!("Device:     {}", client.state.device_id);
+            }
+            DeviceCommand::List => {
+                let client = open(&cli)?;
+                println!(
+                    "this device: {} (mailbox {})",
+                    client.state.device_id, client.state.mailbox
+                );
+                let devices = app::list_devices(&client).await?;
+                if devices.is_empty() {
+                    println!("no linked devices registered on the relay");
+                } else {
+                    for device in devices {
+                        println!(
+                            "{}  mailbox {}  registered {}",
+                            device.device_id, device.mailbox, device.created_at
+                        );
+                    }
+                }
+            }
+            DeviceCommand::Unlink { device_id } => {
+                let mut client = open(&cli)?;
+                app::unlink_device(&mut client, device_id).await?;
+                println!("device {device_id} revoked. Its credential and queued mail are gone.");
             }
         },
         Command::Admin { command } => {

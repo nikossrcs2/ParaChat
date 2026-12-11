@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" width="320" height="200">
+  <rect x="0" y="0" width="320" height="200" fill="#000000" />
+
+  <!-- Mark: the two strokes from logo-dark.svg, left-aligned. -->
+  <g transform="translate(8 10)" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Top half -->
+    <polyline points="85,20 35,80 85,80" />
+    <!-- Bottom half -->
+    <polyline points="35,100 85,100 35,160" />
+  </g>
+
+  <!-- Wordmark. -->
+  <text x="148" y="101" fill="#ffffff" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="40" font-weight="700" text-anchor="start" dominant-baseline="middle">ParaChat</text>
+</svg>

@@ -13,7 +13,9 @@ pub mod olm;
 pub mod sas;
 pub mod seal;
 
-pub use bundle::{build_account_bundle, verify_bundle, VerifiedBundle};
+pub use bundle::{
+    build_account_bundle, merge_bundles, verify_bundle, verify_bundle_signatures, VerifiedBundle,
+};
 pub use epoch::EpochChain;
 pub use keys::{
     device_ed_from_seed, device_x_from_seed, ed_public, master_from_seed, sign, verify, x_public,

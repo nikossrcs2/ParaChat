@@ -1,4 +1,5 @@
 /target
+/dist/
 **/*.rs.bk
 data/
 profiles/
@@ -28,3 +29,30 @@ deploy/acme/
 *.7z
 *.tar
 *.gz
+
+# Android / Gradle Build Artifacts
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+.apt_generated
+.classpath
+.project
+.settings
+bin/
+gen/
+out/
+.navigation/
+
+# Vendored Android toolchains live outside the repo (Gradle distributions,
+# a bundled JDK). Never commit them.
+mobile/android/gradle-*/
+mobile/android/jdk*/
+mobile/android/.gradle/
+mobile/android/local.properties
+mobile/android/*.apk
+mobile/android/app/*.apk
+mobile/android/app/*.aab
+mobile/ios/.build/
+mobile/ios/DerivedData/

@@ -118,9 +118,59 @@ const MAX_FUTURE_SKEW_SECS: u64 = 300;
 /// purpose: a stale prekey bundle must not silently authorize delivery.
 const MAX_EPOCH_AGE: u32 = 1;
 
-/// Verify every signature and binding in a bundle. `expected_master` is the
-/// pinned key for an already-verified contact; if present it must match.
-pub fn verify_bundle(
+/// Merge a freshly built single-device record into the bundle currently
+/// published for the account. A device must never publish only itself: that
+/// would erase every other linked device from the account bundle. Other
+/// devices' records are kept exactly as published (their one-time keys are
+/// theirs to rotate), this device's record is replaced, and the master key
+/// re-signs the whole bundle. Devices are sorted by id so the result is
+/// deterministic.
+pub fn merge_bundles(
+    master: &SigningKey,
+    existing: Option<AccountBundle>,
+    own: AccountBundle,
+) -> Result<AccountBundle> {
+    let own_device = own
+        .devices
+        .first()
+        .cloned()
+        .ok_or_else(|| CryptoError::Encoding("own bundle has no device".into()))?;
+    let mut devices: Vec<DeviceBundle> = Vec::new();
+    if let Some(existing) = existing {
+        if existing.account != own.account || existing.master_pub != own.master_pub {
+            return Err(CryptoError::AccountMismatch);
+        }
+        devices.extend(
+            existing
+                .devices
+                .into_iter()
+                .filter(|device| device.device_id != own_device.device_id),
+        );
+    }
+    devices.push(own_device);
+    devices.sort_by_key(|device| device.device_id.to_hex());
+    let mut bundle = AccountBundle {
+        v: PROTOCOL_VERSION,
+        account: own.account,
+        master_pub: own.master_pub,
+        devices,
+        issued_at: own.issued_at,
+        sig_master: Sig64::zero(),
+    };
+    let tbs = account_tbs(&bundle)?;
+    bundle.sig_master = sign(master, &tbs);
+    Ok(bundle)
+}
+
+/// Verify every signature and binding in a bundle, without the epoch
+/// freshness window. `expected_master` is the pinned key for an
+/// already-verified contact; if present it must match.
+///
+/// This is the right check when *publishing or merging*: a merged bundle
+/// legitimately contains records for linked devices that are currently
+/// offline, and their (stale) epoch must not invalidate the whole bundle.
+/// Epochs from the future and duplicate devices are still rejected.
+pub fn verify_bundle_signatures(
     bundle: &AccountBundle,
     now: u64,
     expected_master: Option<&Key32>,
@@ -164,13 +214,16 @@ pub fn verify_bundle(
         if device.device_id != device_id_from_ed25519(device.ed25519.as_bytes()) {
             return Err(CryptoError::DeviceMismatch);
         }
-        if device.epoch > now_epoch.saturating_add(1)
-            || device.epoch.saturating_add(MAX_EPOCH_AGE) < now_epoch
-        {
+        if device.epoch > now_epoch.saturating_add(1) {
             return Err(CryptoError::EpochWindow {
                 epoch: device.epoch,
                 local: now_epoch,
             });
+        }
+        if device.issued_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+            return Err(CryptoError::Encoding(
+                "device record issued in the future".into(),
+            ));
         }
         let device_key = verifying_key(&device.ed25519)?;
         let epoch_key = verifying_key(&device.epoch_pub)?;
@@ -191,6 +244,30 @@ pub fn verify_bundle(
         devices: bundle.devices.clone(),
         issued_at: bundle.issued_at,
     })
+}
+
+/// Verify a bundle for *sending*: all signatures must pass, and only devices
+/// whose epoch record is fresh enough to trust are kept. With several linked
+/// devices, one offline phone must not make the whole account bundle
+/// unusable, but sending to a device whose record has rotated away must stay
+/// fail-closed. If no device is fresh the bundle is rejected.
+pub fn verify_bundle(
+    bundle: &AccountBundle,
+    now: u64,
+    expected_master: Option<&Key32>,
+) -> Result<VerifiedBundle> {
+    let mut verified = verify_bundle_signatures(bundle, now, expected_master)?;
+    let now_epoch = epoch_of(now);
+    let fresh_epoch = now_epoch.saturating_sub(MAX_EPOCH_AGE);
+    verified.devices.retain(|device| {
+        device.epoch >= fresh_epoch && device.epoch <= now_epoch.saturating_add(1)
+    });
+    if verified.devices.is_empty() {
+        return Err(CryptoError::Encoding(
+            "bundle has no device with a fresh epoch record".into(),
+        ));
+    }
+    Ok(verified)
 }
 
 #[cfg(test)]
@@ -243,5 +320,45 @@ mod tests {
             verify_bundle(&bundle, parachat_proto::now_unix(), Some(&wrong)),
             Err(CryptoError::PinMismatch)
         ));
+    }
+
+    #[test]
+    fn merge_keeps_other_devices_and_resigns() {
+        let (master, first, _x) = make();
+        // A second device for the same master, built as its own bundle.
+        let device_ed = SigningKey::from_bytes(&random_seed());
+        let device_x = StaticSecret::from(random_seed());
+        let mut account = olm::new_account();
+        let otks = olm::generate_otks(&mut account, 1);
+        let epoch = EpochChain::from_master(&master.to_bytes(), current_epoch());
+        let second = build_account_bundle(BundleInput {
+            master: &master,
+            device_ed: &device_ed,
+            device_x: &device_x,
+            olm_curve: olm::identity_curve(&account),
+            mailbox: MailboxId::random(),
+            one_time_keys: otks,
+            epoch: &epoch,
+            now: parachat_proto::now_unix(),
+        })
+        .unwrap();
+
+        let merged = merge_bundles(&master, Some(first.clone()), second.clone()).unwrap();
+        assert_eq!(merged.devices.len(), 2);
+        let verified =
+            verify_bundle(&merged, parachat_proto::now_unix(), None).expect("verify merged");
+        assert_eq!(verified.devices.len(), 2);
+
+        // Re-publishing the first device replaces only its own record.
+        let republished = merge_bundles(&master, Some(merged), first).unwrap();
+        assert_eq!(republished.devices.len(), 2);
+        assert!(verify_bundle(&republished, parachat_proto::now_unix(), None).is_ok());
+
+        // Signature verification tolerates devices that have gone stale
+        // (offline linked devices in a merged bundle), while strict
+        // verification for sending rejects them once no device is fresh.
+        let later = parachat_proto::now_unix() + 48 * 3600;
+        assert!(verify_bundle_signatures(&republished, later, None).is_ok());
+        assert!(verify_bundle(&republished, later, None).is_err());
     }
 }

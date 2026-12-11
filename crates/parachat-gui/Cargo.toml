@@ -9,6 +9,13 @@ rust-version.workspace = true
 name = "parachat-gui"
 path = "src/main.rs"
 
+[build-dependencies]
+# Rasterize the SVG marks in `assets/` into the window icons at build time.
+# Text support is not needed and is disabled to keep the build lean.
+resvg = { version = "0.45", default-features = false }
+tiny-skia = "0.11"
+usvg = { version = "0.45", default-features = false }
+
 [dependencies]
 parachat-client.workspace = true
 parachat-proto.workspace = true

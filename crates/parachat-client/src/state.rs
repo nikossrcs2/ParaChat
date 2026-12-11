@@ -133,6 +133,10 @@ pub struct Client {
     /// True when the daily PIN rotation window has passed. The GUI blocks
     /// normal use until `rotate_pin` succeeds.
     pub pin_rotation_due: bool,
+    /// This account's device records as last fetched from our own published
+    /// bundle. Used to authenticate self-sync copies from our other devices.
+    /// Transient: never persisted, refreshed on receive/publish.
+    pub own_devices: Vec<DeviceBundle>,
 }
 
 pub fn state_path(data_dir: &Path, profile: &str) -> anyhow::Result<PathBuf> {
@@ -284,6 +288,7 @@ impl Client {
             passphrase,
             epoch_skipped,
             pin_rotation_due,
+            own_devices: Vec::new(),
         })
     }
 
@@ -315,6 +320,7 @@ impl Client {
             passphrase,
             epoch_skipped: 0,
             pin_rotation_due: false,
+            own_devices: Vec::new(),
         };
         client.save()?;
         crate::lock::initialize(data_dir, &profile, now_unix())?;

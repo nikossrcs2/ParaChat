@@ -10,7 +10,7 @@ async fn registration_starts_on_standard_and_operator_can_upgrade() -> anyhow::R
     let relay = parachat_testkit::TestRelay::start().await?;
     let dir = client_dir()?;
 
-    let client = app::init(
+    let mut client = app::init(
         InitOptions {
             profile: "alice".into(),
             server: relay.url.clone(),
@@ -33,6 +33,11 @@ async fn registration_starts_on_standard_and_operator_can_upgrade() -> anyhow::R
         .await?
         .expect("registered account");
     assert_eq!(row.tier, Tier::Premium);
+
+    // The client picks the operator upgrade up from /v1/me.
+    let tier = app::refresh_tier(&mut client).await?;
+    assert_eq!(tier, Tier::Premium);
+    assert_eq!(client.state.tier, Tier::Premium);
 
     Ok(())
 }

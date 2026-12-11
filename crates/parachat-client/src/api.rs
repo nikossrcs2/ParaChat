@@ -1,8 +1,9 @@
 use parachat_proto::pow::{PowChallenge, PowSolution};
 use parachat_proto::{
     AccountId, AckRequest, AdminAccountsResponse, AdminLoginRequest, AdminSessionResponse,
-    AdminStatusResponse, AdminTierRequest, AdminTierResponse, DepositResponse, ErrorResponse,
-    InboxResponse, MailboxId, MsgId, PowRequest, RegisterRequest, ServerInfoResponse,
+    AdminStatusResponse, AdminTierRequest, AdminTierResponse, DepositResponse, DeviceId,
+    DevicesResponse, ErrorResponse, InboxResponse, MailboxId, MsgId, PowRequest,
+    RegisterDeviceRequest, RegisterDeviceResponse, RegisterRequest, ServerInfoResponse,
     UploadAttachmentResponse,
 };
 use reqwest::{Response, StatusCode};
@@ -124,6 +125,70 @@ impl Relay {
             .post(self.url("/v1/register"))
             .header("content-type", "application/json")
             .body(body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        Self::check(response).await?;
+        Ok(())
+    }
+
+    pub async fn register_device(
+        &self,
+        request: &RegisterDeviceRequest,
+    ) -> Result<RegisterDeviceResponse> {
+        let body = serde_json::to_vec(request).map_err(|e| ApiError::Encoding(e.to_string()))?;
+        let response = self
+            .http
+            .post(self.url("/v1/register-device"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let response = Self::check(response).await?;
+        response
+            .json()
+            .await
+            .map_err(|e| ApiError::Encoding(e.to_string()))
+    }
+
+    /// Linked devices registered for the authenticated account.
+    pub async fn me(&self, token: &str) -> Result<parachat_proto::MeResponse> {
+        let response = self
+            .http
+            .get(self.url("/v1/me"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let response = Self::check(response).await?;
+        response
+            .json()
+            .await
+            .map_err(|e| ApiError::Encoding(e.to_string()))
+    }
+
+    pub async fn list_devices(&self, token: &str) -> Result<DevicesResponse> {
+        let response = self
+            .http
+            .get(self.url("/v1/devices"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let response = Self::check(response).await?;
+        response
+            .json()
+            .await
+            .map_err(|e| ApiError::Encoding(e.to_string()))
+    }
+
+    /// Revoke one linked device of the authenticated account.
+    pub async fn delete_device(&self, token: &str, device_id: &DeviceId) -> Result<()> {
+        let response = self
+            .http
+            .delete(self.url(&format!("/v1/device/{}", device_id.to_hex())))
+            .bearer_auth(token)
             .send()
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;

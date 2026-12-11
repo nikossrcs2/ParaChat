@@ -5,6 +5,7 @@
 //! and receive, groups) with explicit security warnings. All crypto and network
 //! work happens on the worker thread.
 
+use crate::brand;
 use crate::worker::{self, AdminView, Command, ContactView, Event, GroupView, Snapshot};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, ScrollArea, TextEdit};
 use parachat_client::paths::DEFAULT_PUBLIC_RELAY;
@@ -12,12 +13,32 @@ use parachat_proto::{AccountId, GroupId};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WARN: Color32 = Color32::from_rgb(230, 160, 60);
-const BAD: Color32 = Color32::from_rgb(225, 95, 85);
-const GOOD: Color32 = Color32::from_rgb(105, 195, 125);
-const DIM: Color32 = Color32::from_rgb(150, 150, 155);
+/// Dimmed labels that stay readable in both themes.
+fn dim(ui: &egui::Ui) -> Color32 {
+    ui.visuals().weak_text_color()
+}
+
+/// Warning labels, themed by egui.
+fn warn(ui: &egui::Ui) -> Color32 {
+    ui.visuals().warn_fg_color
+}
+
+/// Error labels, themed by egui.
+fn bad(ui: &egui::Ui) -> Color32 {
+    ui.visuals().error_fg_color
+}
+
+/// Positive/verified labels. egui has no semantic colour for this.
+fn good(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(105, 195, 125)
+    } else {
+        Color32::from_rgb(22, 120, 58)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -88,6 +109,9 @@ pub struct ParaChatApp {
     restore_mode: bool,
     restore_uid: String,
     restore_key: String,
+    multisession_mode: bool,
+    multisession_uid: String,
+    multisession_master_key: String,
 
     pin_new: String,
     pin_confirm: String,
@@ -119,6 +143,7 @@ pub struct ParaChatApp {
     auto_refresh: bool,
     last_refresh: Instant,
     show_logs: bool,
+    dark_mode: bool,
 }
 
 impl ParaChatApp {
@@ -127,8 +152,13 @@ impl ParaChatApp {
         data_dir: PathBuf,
         profile: String,
         server: String,
+        dark_mode: bool,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.set_theme(if dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let commands = worker::spawn(event_tx);
         Self {
@@ -150,6 +180,9 @@ impl ParaChatApp {
             restore_mode: false,
             restore_uid: String::new(),
             restore_key: String::new(),
+            multisession_mode: false,
+            multisession_uid: String::new(),
+            multisession_master_key: String::new(),
             pin_new: String::new(),
             pin_confirm: String::new(),
             add_uid: String::new(),
@@ -174,6 +207,7 @@ impl ParaChatApp {
             auto_refresh: true,
             last_refresh: Instant::now(),
             show_logs: false,
+            dark_mode,
         }
     }
 
@@ -184,6 +218,21 @@ impl ParaChatApp {
             self.busy = false;
             self.error = Some("the background worker stopped unexpectedly".into());
         }
+    }
+
+    /// Switch the whole UI theme and swap the window/taskbar icon to the
+    /// matching light or dark variant.
+    fn set_dark(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark_mode = dark;
+        ctx.set_theme(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(brand::icon(
+            dark,
+        )))));
+        brand::save_theme(std::path::Path::new(&self.data_dir), dark);
     }
 
     fn log(&mut self, text: &str) {
@@ -362,6 +411,33 @@ impl ParaChatApp {
             self.passphrase_confirm.clear();
             self.restore_key.clear();
             self.send(command);
+        } else if self.multisession_mode {
+            if self.passphrase != self.passphrase_confirm {
+                self.error = Some("passphrases do not match".into());
+                return;
+            }
+            if self.multisession_uid.trim().is_empty()
+                || self.multisession_master_key.trim().is_empty()
+            {
+                self.error = Some("device link code and link key are required".into());
+                return;
+            }
+            if self.server.trim().is_empty() {
+                self.error = Some("relay URL is empty".into());
+                return;
+            }
+            let command = Command::Link {
+                profile: self.profile.trim().to_string(),
+                server: self.server.trim().to_string(),
+                code: self.multisession_uid.trim().to_string(),
+                key: self.multisession_master_key.trim().to_string(),
+                data_dir: PathBuf::from(data_dir),
+                passphrase: std::mem::take(&mut self.passphrase),
+            };
+            self.passphrase_confirm.clear();
+            self.multisession_uid.clear();
+            self.multisession_master_key.clear();
+            self.send(command);
         } else {
             if self.server.trim().is_empty() {
                 self.error = Some("relay URL is empty".into());
@@ -440,17 +516,28 @@ impl ParaChatApp {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
+                brand::mark_widget(ui, 25.0);
+                ui.add_space(4.0);
                 ui.heading("ParaChat");
                 ui.label(
                     RichText::new("security-first end-to-end messaging")
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
                 if let Some(account) = &account {
                     ui.separator();
                     ui.label(RichText::new(short_hex(account)).monospace());
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (label, tip) = if self.dark_mode {
+                        ("Light mode", "Switch to the light theme")
+                    } else {
+                        ("Dark mode", "Switch to the dark theme")
+                    };
+                    if ui.button(label).on_hover_text(tip).clicked() {
+                        self.set_dark(ctx, !self.dark_mode);
+                    }
+                    ui.separator();
                     if logged_in {
                         if ui
                             .add_enabled(!busy, egui::Button::new("Lock"))
@@ -482,11 +569,11 @@ impl ParaChatApp {
             });
 
             if let Some(error) = &self.error {
-                ui.colored_label(BAD, format!("Error: {error}"));
+                ui.colored_label(bad(ui), format!("Error: {error}"));
             }
             if logged_in && epoch_skipped > 0 {
                 ui.colored_label(
-                    WARN,
+                    warn(ui),
                     format!(
                         "Clock/epoch note: advanced {epoch_skipped} hourly epoch(s) since last use."
                     ),
@@ -494,7 +581,7 @@ impl ParaChatApp {
             }
             if logged_in && pending > 0 {
                 ui.colored_label(
-                    WARN,
+                    warn(ui),
                     format!("{pending} message(s) are locked pending verification or a group key."),
                 );
             }
@@ -523,7 +610,7 @@ impl ParaChatApp {
                     RichText::new(format!("{}…", &snapshot.account.to_hex()[..8]))
                         .monospace()
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
                 ui.separator();
 
@@ -545,15 +632,15 @@ impl ParaChatApp {
                 if self.screen == Screen::Chats {
                     ui.separator();
                     if snapshot.contacts.is_empty() && snapshot.groups.is_empty() {
-                        ui.label(RichText::new("No conversations yet.").color(DIM));
+                        ui.label(RichText::new("No conversations yet.").color(dim(ui)));
                         ui.label(
                             RichText::new("Add a contact, verify its SAS, then chat.")
                                 .small()
-                                .color(DIM),
+                                .color(dim(ui)),
                         );
                     }
                     if !snapshot.contacts.is_empty() {
-                        ui.label(RichText::new("DIRECT").small().color(DIM));
+                        ui.label(RichText::new("DIRECT").small().color(dim(ui)));
                     }
                     for contact in &snapshot.contacts {
                         let marker = if contact.verified { "[v]" } else { "[?]" };
@@ -565,7 +652,7 @@ impl ParaChatApp {
                     }
                     if !snapshot.groups.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("GROUPS").small().color(DIM));
+                        ui.label(RichText::new("GROUPS").small().color(dim(ui)));
                     }
                     for group in &snapshot.groups {
                         let label = format!("# {}", group.name);
@@ -595,7 +682,8 @@ impl ParaChatApp {
         ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                ui.heading("Welcome to ParaChat");
+                brand::lockup(ui, 168.0);
+                ui.add_space(6.0);
                 ui.label(
                     "Your keys and messages are stored encrypted on this machine. \
                      The relay only sees ciphertext and routing metadata.",
@@ -608,13 +696,14 @@ impl ParaChatApp {
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(
-                            !self.create_mode && !self.restore_mode,
+                            !self.create_mode && !self.restore_mode && !self.multisession_mode,
                             "Open existing profile",
                         )
                         .clicked()
                     {
                         self.create_mode = false;
                         self.restore_mode = false;
+                        self.multisession_mode = false;
                     }
                     if ui
                         .selectable_label(self.create_mode, "Create new identity")
@@ -622,6 +711,7 @@ impl ParaChatApp {
                     {
                         self.create_mode = true;
                         self.restore_mode = false;
+                        self.multisession_mode = false;
                     }
                     if ui
                         .selectable_label(self.restore_mode, "Restore from backup")
@@ -629,6 +719,15 @@ impl ParaChatApp {
                     {
                         self.restore_mode = true;
                         self.create_mode = false;
+                        self.multisession_mode = false;
+                    }
+                    if ui
+                        .selectable_label(self.multisession_mode, "Link another device")
+                        .clicked()
+                    {
+                        self.multisession_mode = true;
+                        self.create_mode = false;
+                        self.restore_mode = false;
                     }
                 });
                 ui.separator();
@@ -667,13 +766,13 @@ impl ParaChatApp {
                                 if ui.small_button("Local relay").clicked() {
                                     self.server = "http://127.0.0.1:8080".to_string();
                                 }
-                                if !self.create_mode && !self.restore_mode {
+                                if !self.create_mode && !self.restore_mode && !self.multisession_mode {
                                     ui.label(
                                         RichText::new(
                                             "Opening with a different relay updates this profile.",
                                         )
                                         .small()
-                                        .color(DIM),
+                                        .color(dim(ui)),
                                     );
                                 }
                             });
@@ -708,7 +807,25 @@ impl ParaChatApp {
                             ui.end_row();
                         }
 
-                        ui.label(if self.restore_mode {
+                        if self.multisession_mode {
+                            ui.label("Device link code");
+                            ui.add(
+                                TextEdit::multiline(&mut self.multisession_uid)
+                                    .desired_width(420.0)
+                                    .hint_text("PCL1-… code from an existing device"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Link key");
+                            ui.add(
+                                TextEdit::singleline(&mut self.multisession_master_key)
+                                    .desired_width(420.0)
+                                    .hint_text("64 hex character one-time link key"),
+                            );
+                            ui.end_row();
+                        }
+
+                        ui.label(if self.restore_mode || self.multisession_mode {
                             "New PIN"
                         } else {
                             "Passphrase"
@@ -721,8 +838,8 @@ impl ParaChatApp {
                         );
                         ui.end_row();
 
-                        if self.create_mode || self.restore_mode {
-                            ui.label(if self.restore_mode {
+                        if self.create_mode || self.restore_mode || self.multisession_mode {
+                            ui.label(if self.restore_mode || self.multisession_mode {
                                 "Repeat new PIN"
                             } else {
                                 "Repeat passphrase"
@@ -740,12 +857,16 @@ impl ParaChatApp {
                 let confirm_ready = self.passphrase == self.passphrase_confirm;
                 let restore_ready =
                     !self.restore_uid.trim().is_empty() && !self.restore_key.trim().is_empty();
+                let multisession_ready =
+                    !self.multisession_uid.trim().is_empty() && !self.multisession_master_key.trim().is_empty();
                 let ready = !self.busy
                     && self.passphrase.len() >= 8
                     && if self.create_mode {
                         confirm_ready && !self.server.trim().is_empty()
                     } else if self.restore_mode {
                         confirm_ready && restore_ready && !self.server.trim().is_empty()
+                    } else if self.multisession_mode {
+                        confirm_ready && multisession_ready && !self.server.trim().is_empty()
                     } else {
                         !self.server.trim().is_empty()
                     };
@@ -753,6 +874,8 @@ impl ParaChatApp {
                     "Create identity"
                 } else if self.restore_mode {
                     "Restore from backup"
+                } else if self.multisession_mode {
+                    "Link this device"
                 } else {
                     "Open profile"
                 };
@@ -774,12 +897,12 @@ impl ParaChatApp {
                      The relay is HTTP-only; put TLS in front of it for any non-loopback use.",
                 )
                 .small()
-                .color(DIM),
+                .color(dim(ui)),
             );
 
             if let Some(error) = &self.error {
                 ui.add_space(8.0);
-                ui.colored_label(BAD, format!("Error: {error}"));
+                ui.colored_label(bad(ui), format!("Error: {error}"));
             }
         });
     }
@@ -790,7 +913,7 @@ impl ParaChatApp {
             ui.vertical_centered(|ui| {
                 ui.heading("Daily PIN change required");
                 ui.colored_label(
-                    WARN,
+                    warn(ui),
                     "The profile is unlocked, but normal use is blocked until you choose a new PIN.",
                 );
                 ui.label(
@@ -835,7 +958,7 @@ impl ParaChatApp {
             });
             if let Some(error) = &self.error {
                 ui.add_space(8.0);
-                ui.colored_label(BAD, format!("Error: {error}"));
+                ui.colored_label(bad(ui), format!("Error: {error}"));
             }
         });
     }
@@ -877,9 +1000,9 @@ impl ParaChatApp {
         ui.horizontal(|ui| {
             ui.heading(&contact.label);
             if contact.verified {
-                ui.colored_label(GOOD, "VERIFIED");
+                ui.colored_label(good(ui), "VERIFIED");
             } else {
-                ui.colored_label(WARN, "UNVERIFIED");
+                ui.colored_label(warn(ui), "UNVERIFIED");
             }
         });
         ui.horizontal(|ui| {
@@ -893,7 +1016,7 @@ impl ParaChatApp {
             ui.add_space(4.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.colored_label(
-                    WARN,
+                    warn(ui),
                     "Unverified: outgoing messages are blocked and incoming messages stay locked.",
                 );
                 ui.label("Compare this short authentication string in person:");
@@ -942,7 +1065,7 @@ impl ParaChatApp {
                     .filter(|entry| direct_entry(entry, snapshot.account, contact.account))
                     .collect();
                 if entries.is_empty() {
-                    ui.label(RichText::new("No messages yet.").color(DIM));
+                    ui.label(RichText::new("No messages yet.").color(dim(ui)));
                 }
                 for entry in entries {
                     self.history_entry_ui(ui, entry);
@@ -951,7 +1074,7 @@ impl ParaChatApp {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("File").small().color(DIM));
+            ui.label(RichText::new("File").small().color(dim(ui)));
             ui.add(
                 TextEdit::singleline(&mut self.attach_path)
                     .desired_width(300.0)
@@ -1009,10 +1132,10 @@ impl ParaChatApp {
             ui.label(
                 RichText::new(format!("{} member(s)", group.members.len()))
                     .small()
-                    .color(DIM),
+                    .color(dim(ui)),
             );
             if group.is_creator {
-                ui.colored_label(DIM, "you are the creator");
+                ui.colored_label(dim(ui), "you are the creator");
             }
         });
         let unverified = group
@@ -1022,7 +1145,7 @@ impl ParaChatApp {
             .count();
         if unverified > 0 {
             ui.colored_label(
-                WARN,
+                warn(ui),
                 format!(
                     "{unverified} unverified member(s) cannot read group messages until verified."
                 ),
@@ -1043,7 +1166,7 @@ impl ParaChatApp {
                     .filter(|entry| entry.group == Some(group.id))
                     .collect();
                 if entries.is_empty() {
-                    ui.label(RichText::new("No messages yet.").color(DIM));
+                    ui.label(RichText::new("No messages yet.").color(dim(ui)));
                 }
                 for entry in entries {
                     self.history_entry_ui(ui, entry);
@@ -1052,7 +1175,7 @@ impl ParaChatApp {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("File").small().color(DIM));
+            ui.label(RichText::new("File").small().color(dim(ui)));
             ui.add(
                 TextEdit::singleline(&mut self.attach_path)
                     .desired_width(300.0)
@@ -1108,7 +1231,7 @@ impl ParaChatApp {
                  after you compare the SAS in person.",
             )
             .small()
-            .color(DIM),
+            .color(dim(ui)),
         );
         ui.add_space(6.0);
 
@@ -1142,7 +1265,7 @@ impl ParaChatApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if snapshot.contacts.is_empty() {
-                    ui.label(RichText::new("No contacts yet.").color(DIM));
+                    ui.label(RichText::new("No contacts yet.").color(dim(ui)));
                 }
                 for contact in &snapshot.contacts {
                     self.contact_card(ui, contact);
@@ -1155,14 +1278,14 @@ impl ParaChatApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&contact.label).strong());
                 if contact.verified {
-                    ui.colored_label(GOOD, "VERIFIED");
+                    ui.colored_label(good(ui), "VERIFIED");
                 } else {
-                    ui.colored_label(WARN, "UNVERIFIED");
+                    ui.colored_label(warn(ui), "UNVERIFIED");
                 }
                 ui.label(
                     RichText::new(format!("{} device(s)", contact.devices))
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
             });
             ui.horizontal(|ui| {
@@ -1174,7 +1297,7 @@ impl ParaChatApp {
             ui.label(
                 RichText::new(format!("master {}", short_hex(&contact.master)))
                     .small()
-                    .color(DIM),
+                    .color(dim(ui)),
             );
             ui.label(format!("SAS: {}", contact.sas));
 
@@ -1210,7 +1333,7 @@ impl ParaChatApp {
             if self.confirm_delete_contact == Some(contact.account) {
                 ui.separator();
                 ui.colored_label(
-                    WARN,
+                    warn(ui),
                     "Delete this contact? Its local 1:1 messages, file keys and Olm sessions \
                      are removed from this profile. The other person's copy and the relay are \
                      unchanged. Group messages are kept.",
@@ -1220,7 +1343,7 @@ impl ParaChatApp {
                     if ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new("Delete contact").color(BAD)),
+                            egui::Button::new(RichText::new("Delete contact").color(bad(ui))),
                         )
                         .clicked()
                     {
@@ -1278,7 +1401,7 @@ impl ParaChatApp {
                  change membership. Unverified members stay locked.",
             )
             .small()
-            .color(DIM),
+            .color(dim(ui)),
         );
         ui.add_space(6.0);
 
@@ -1309,7 +1432,7 @@ impl ParaChatApp {
             ui.label(
                 RichText::new("Only contacts whose SAS you already verified receive a key.")
                     .small()
-                    .color(DIM),
+                    .color(dim(ui)),
             );
         });
 
@@ -1318,7 +1441,7 @@ impl ParaChatApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if snapshot.groups.is_empty() {
-                    ui.label(RichText::new("No groups yet.").color(DIM));
+                    ui.label(RichText::new("No groups yet.").color(dim(ui)));
                 }
                 for group in &snapshot.groups {
                     self.group_card(ui, group);
@@ -1331,18 +1454,18 @@ impl ParaChatApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("# {}", group.name)).strong());
                 if group.is_creator {
-                    ui.colored_label(DIM, "creator");
+                    ui.colored_label(dim(ui), "creator");
                 }
                 ui.label(
                     RichText::new(format!("creator {}", short_hex(&group.creator.to_hex())))
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
                 ui.label(
                     RichText::new(short_hex(&group.id.to_hex()))
                         .monospace()
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
             });
             for member in &group.members {
@@ -1353,9 +1476,9 @@ impl ParaChatApp {
                         member.label.clone()
                     });
                     if member.verified {
-                        ui.colored_label(GOOD, "verified");
+                        ui.colored_label(good(ui), "verified");
                     } else {
-                        ui.colored_label(WARN, "UNVERIFIED");
+                        ui.colored_label(warn(ui), "UNVERIFIED");
                     }
                     if group.is_creator
                         && self.manage_group == Some(group.id)
@@ -1408,13 +1531,13 @@ impl ParaChatApp {
                 ui.separator();
                 if group.is_creator {
                     ui.colored_label(
-                        WARN,
+                        warn(ui),
                         "Delete this group from this profile? Its local message history is \
                          removed. Other members keep their copy; no delete notice is sent.",
                     );
                 } else {
                     ui.colored_label(
-                        WARN,
+                        warn(ui),
                         "Leave this group? Its local message history is removed. No leave \
                          message is sent, so the creator still lists this UID until they \
                          remove it.",
@@ -1428,7 +1551,10 @@ impl ParaChatApp {
                         "Leave group"
                     };
                     if ui
-                        .add_enabled(ready, egui::Button::new(RichText::new(label).color(BAD)))
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(RichText::new(label).color(bad(ui))),
+                        )
                         .clicked()
                     {
                         self.confirm_leave_group = None;
@@ -1468,7 +1594,7 @@ impl ParaChatApp {
                 ui.label(
                     RichText::new("Adding a member rotates the group key for verified members.")
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
             }
         });
@@ -1483,7 +1609,7 @@ impl ParaChatApp {
                  and no identity authority.",
             )
             .small()
-            .color(DIM),
+            .color(dim(ui)),
         );
         ui.add_space(8.0);
 
@@ -1509,6 +1635,32 @@ impl ParaChatApp {
                     ui.label(RichText::new(&snapshot.master).monospace().small());
                     if ui.small_button("copy").clicked() {
                         ui.ctx().copy_text(snapshot.master.clone());
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Device link");
+                ui.horizontal(|ui| {
+                    if ui.button("Generate link code").clicked() {
+                        self.send(Command::ExportLink);
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Creates a one-time PCL1 code + key for another device or profile \
+                             of this account (shown in the log). The new device gets its own \
+                             mailbox and can be revoked anytime.",
+                        )
+                        .small()
+                        .color(dim(ui)),
+                    );
+                });
+                ui.end_row();
+
+                ui.label("Device");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&snapshot.device).monospace());
+                    if ui.small_button("copy").clicked() {
+                        ui.ctx().copy_text(snapshot.device.clone());
                     }
                 });
                 ui.end_row();
@@ -1569,7 +1721,7 @@ impl ParaChatApp {
                      this profile from the relay. The relay only sees an encrypted blob.",
                 )
                 .small()
-                .color(DIM),
+                .color(dim(ui)),
             );
             ui.horizontal(|ui| {
                 if ui
@@ -1618,7 +1770,7 @@ impl ParaChatApp {
             ui.label(
                 RichText::new("A PIN change is required once every 24 hours.")
                     .small()
-                    .color(DIM),
+                    .color(dim(ui)),
             );
         });
 
@@ -1634,7 +1786,7 @@ impl ParaChatApp {
                  • Unverified senders stay locked until you verify their SAS in person.",
             )
             .small()
-            .color(DIM),
+            .color(dim(ui)),
         );
     }
 
@@ -1660,7 +1812,7 @@ impl ParaChatApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.logs.is_empty() {
-                            ui.label(RichText::new("No activity yet.").color(DIM));
+                            ui.label(RichText::new("No activity yet.").color(dim(ui)));
                         }
                         for line in &self.logs {
                             ui.label(RichText::new(line).small().monospace());
@@ -1687,7 +1839,7 @@ impl ParaChatApp {
                         });
                     }
                     Err(err) => {
-                        ui.colored_label(BAD, format!("Could not render QR: {err}"));
+                        ui.colored_label(bad(ui), format!("Could not render QR: {err}"));
                     }
                 }
                 ui.label(RichText::new(&uri).small().monospace());
@@ -1707,7 +1859,7 @@ impl ParaChatApp {
                 ui.label(
                     RichText::new(format!("Attachment: {} ({} bytes)", file.name, file.size))
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                 );
                 if ui.small_button("Save…").clicked() {
                     self.save_path = file.name.clone();
@@ -1742,7 +1894,7 @@ impl ParaChatApp {
                  operator's uniform retention and upload limits."
             })
             .small()
-            .color(DIM),
+            .color(dim(ui)),
         );
         ui.add_space(6.0);
 
@@ -1758,7 +1910,7 @@ impl ParaChatApp {
                     }
                 ))
                 .small()
-                .color(DIM),
+                .color(dim(ui)),
             );
         }
 
@@ -1786,7 +1938,7 @@ impl ParaChatApp {
                     ui.label(
                         RichText::new("Admin account is initialized. Log in with its password.")
                             .small()
-                            .color(DIM),
+                            .color(dim(ui)),
                     );
                     ui.horizontal(|ui| {
                         ui.label("Admin password");
@@ -1807,7 +1959,7 @@ impl ParaChatApp {
                 }
                 Some(false) => {
                     ui.colored_label(
-                        WARN,
+                        warn(ui),
                         "No Admin account exists on this relay yet. Set a password now.",
                     );
                     ui.horizontal(|ui| {
@@ -1835,7 +1987,7 @@ impl ParaChatApp {
                     ui.label(
                         RichText::new("Check the status before logging in.")
                             .small()
-                            .color(DIM),
+                            .color(dim(ui)),
                     );
                 }
             }
@@ -1869,7 +2021,7 @@ impl ParaChatApp {
                             "Paste a UID with Ctrl+V. You can also show your own UID as a QR.",
                         )
                         .small()
-                        .color(DIM),
+                        .color(dim(ui)),
                     );
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.admin_premium, true, "Premium");
@@ -1902,7 +2054,7 @@ impl ParaChatApp {
                          listed below for diagnostics only.",
                     )
                     .small()
-                    .color(DIM),
+                    .color(dim(ui)),
                 );
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Reload accounts"))
@@ -1922,17 +2074,17 @@ impl ParaChatApp {
                         .map(|view| view.accounts.clone())
                         .unwrap_or_default();
                     if accounts.is_empty() {
-                        ui.label(RichText::new("No accounts registered yet.").color(DIM));
+                        ui.label(RichText::new("No accounts registered yet.").color(dim(ui)));
                     }
                     for account in accounts {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(account.uid.to_hex()).monospace().small());
                             if !snapshot.tiers_enabled {
-                                ui.colored_label(DIM, "uniform");
+                                ui.colored_label(dim(ui), "uniform");
                             } else if account.tier == "premium" {
-                                ui.colored_label(GOOD, "PREMIUM");
+                                ui.colored_label(good(ui), "PREMIUM");
                             } else {
-                                ui.colored_label(DIM, "standard");
+                                ui.colored_label(dim(ui), "standard");
                             }
                             if snapshot.tiers_enabled
                                 && account.tier != "premium"
@@ -1958,7 +2110,7 @@ impl ParaChatApp {
                             ui.label(
                                 RichText::new(format!("created {}", fmt_time(account.created_at)))
                                     .small()
-                                    .color(DIM),
+                                    .color(dim(ui)),
                             );
                         });
                     }
@@ -1990,10 +2142,10 @@ fn history_entry_ui(ui: &mut egui::Ui, entry: &worker::HistoryView) {
         ui.label(
             RichText::new(format!("{who} · {}", fmt_time(entry.sent_at)))
                 .small()
-                .color(DIM),
+                .color(dim(ui)),
         );
         if let Some(warning) = &entry.warning {
-            ui.colored_label(WARN, warning);
+            ui.colored_label(warn(ui), warning);
         }
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_max_width(520.0);

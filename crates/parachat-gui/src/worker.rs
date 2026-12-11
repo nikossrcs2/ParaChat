@@ -32,6 +32,15 @@ pub enum Command {
         data_dir: PathBuf,
         passphrase: String,
     },
+    Link {
+        profile: String,
+        server: String,
+        code: String,
+        key: String,
+        data_dir: PathBuf,
+        passphrase: String,
+    },
+    ExportLink,
     Refresh,
     Receive,
     RotatePin {
@@ -122,6 +131,7 @@ pub struct Snapshot {
     pub profile: String,
     pub server: String,
     pub account: AccountId,
+    pub device: String,
     pub master: String,
     pub mailbox: String,
     pub tier: String,
@@ -335,6 +345,9 @@ async fn handle(
             let passphrase = passphrase_bytes(passphrase)?;
             let mut client = Client::open(&profile, &data_dir, passphrase)?;
             client.set_server(&server)?;
+            if let Err(err) = app::refresh_tier(&mut client).await {
+                tracing::warn!(error = %err, "tier refresh failed; keeping stored tier");
+            }
             admin.relay = client.state.server.clone();
             refresh_capabilities(admin, &client).await;
             let note = if client.epoch_skipped > 0 {
@@ -383,8 +396,8 @@ async fn handle(
             data_dir,
             passphrase,
         } => {
-            let uid = parse_account(&uid)?;
             let passphrase = passphrase_bytes(passphrase)?;
+            let uid = parse_account(&uid)?;
             let client = app::restore_from_recovery(
                 &data_dir,
                 &profile,
@@ -402,6 +415,38 @@ async fn handle(
                  save the recovery key again."
             )))
         }
+        Command::Link {
+            profile,
+            server,
+            code,
+            key,
+            data_dir,
+            passphrase,
+        } => {
+            let passphrase = passphrase_bytes(passphrase)?;
+            let client =
+                app::import_device_link(&data_dir, &profile, &code, &key, &server, passphrase)
+                    .await?;
+            admin.relay = client.state.server.clone();
+            refresh_capabilities(admin, &client).await;
+            *slot = Some(client);
+            Ok(Some(format!(
+                "Linked '{profile}' as a new device of this account. It has its own mailbox \
+                 and credential, shares your verified contacts, and receives copies of \
+                 messages sent on your other devices. The account recovery backup was not \
+                 changed."
+            )))
+        }
+        Command::ExportLink => {
+            let client = current(slot)?;
+            let exported = app::export_device_link(client)?;
+            Ok(Some(format!(
+                "Device link code (paste this on the new device):\n{}\n\n\
+                 Link key (enter this on the new device too; treat both as secrets and \
+                 generate a fresh pair per device):\n{}",
+                exported.code, exported.key
+            )))
+        }
         Command::Refresh => {
             let client = current(slot)?;
             app::refresh_bundle(client).await?;
@@ -413,6 +458,9 @@ async fn handle(
         Command::Receive => {
             let client = current(slot)?;
             let received = app::recv(client).await?;
+            if let Err(err) = app::refresh_tier(client).await {
+                tracing::warn!(error = %err, "tier refresh failed; keeping stored tier");
+            }
             let mut note = Vec::new();
             if received.messages.is_empty() {
                 note.push("No new messages.".to_string());
@@ -802,6 +850,7 @@ fn snapshot(client: &Client, tiers_enabled: bool) -> anyhow::Result<Snapshot> {
         profile: client.state.profile.clone(),
         server: client.state.server.clone(),
         account,
+        device: client.state.device_id.to_hex(),
         master,
         mailbox,
         tier: tier.to_string(),

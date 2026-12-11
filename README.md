@@ -126,8 +126,8 @@ and `--blob-dir`.
 
 The GUI shows the UID, SAS and QR verification material, supports 1:1 and group
 chat, encrypted file upload/save, daily PIN rotation, recovery backup/restore,
-and refuses to send to unverified contacts. It also has a **Relay Admin** screen
-for the relay's Admin account (see below).
+light/dark themes, and refuses to send to unverified contacts. It also has a
+**Relay Admin** screen for the relay's Admin account (see below).
 
 ### Files
 
@@ -167,6 +167,54 @@ settings.
 - After a wipe: `parachat recovery restore --uid <uid> --key <key> --server
   <relay>` (or "Restore from backup" in the GUI) recreates the profile and pulls
   the encrypted messages back locally.
+
+### Linking another device or profile (multi-device)
+
+One account (UID) can be used from several devices/profiles at once. Each
+linked device gets its own device keys, mailbox, relay credential, Olm
+account and PIN, but shares the account identity: verified contacts, group
+membership/inbound keys, and the account recovery key carry over, and
+senders fan out one encrypted copy per device. Messages either device sends
+are carbon-copied to the account's other devices, so conversations stay in
+sync from the moment of linking (earlier history is not transferred).
+
+To link a second device, generate a one-time link code on an existing
+device and import it on the new one:
+
+```bash
+# On the existing device:
+parachat --profile alice device export
+# -> prints a PCL1-... code and a separate 64-hex link key; treat both as
+#    secrets, use them once, then destroy them.
+
+# On the new device (profile must not exist yet):
+parachat --profile alice-phone device import --code-file link.txt --key <link-key>
+```
+
+In the GUI, use **Identity → Generate link code** on the existing device and
+**Link another device** on the login screen of the new one. The code is
+AEAD-encrypted under the link key, so neither half alone is useful; the
+relay only accepts the new device when the request is signed with the
+account master key carried in the encrypted payload.
+
+Manage linked devices with:
+
+```bash
+parachat --profile alice device list
+parachat --profile alice device unlink <device-id>   # e.g. a lost phone
+```
+
+Unlinking revokes that device's relay credential immediately and drops its
+queued mail; other devices keep working. All clients of an account must run
+a current build: publishing merges device records into the account bundle,
+and older clients that publish single-device bundles are rejected by the
+relay instead of erasing linked devices. The relay must also be upgraded
+for device registration/listing endpoints.
+
+Residual risk, honestly: every linked device holds the account master
+secret (needed to re-sign the merged bundle), so compromising any one
+device compromises the account. Revoking a device stops its relay
+credential, but cannot erase keys already copied from it.
 
 ### Relay Admin
 
@@ -298,7 +346,8 @@ cargo test --workspace
 The integration tests start the real relay in-process on ephemeral ports and
 cover 1:1, multi-sender groups, locked unverified messages, replay/tamper
 rejection, bundle tampering, proxy-aware rate limiting, encrypted attachment
-round-trips and limits, recovery restore, PIN rotation/panic wipe, and
+round-trips and limits, recovery restore, PIN rotation/panic wipe,
+multi-device linking/fan-out/revocation, account-wide quotas, and
 relay-authenticated Admin tier changes.
 
 ## Security notes

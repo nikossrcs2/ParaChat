@@ -19,6 +19,7 @@
 //!     --server http://127.0.0.1:8080 --server-config config/server.gui.toml
 //! ```
 
+mod brand;
 mod ui;
 mod worker;
 
@@ -106,9 +107,11 @@ fn main() -> anyhow::Result<()> {
     eprintln!("ParaChat GUI profile data: {}", data_dir.display());
     eprintln!("Relay: {server}");
 
+    let dark_mode = brand::load_theme(&data_dir).unwrap_or(true);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("ParaChat")
+            .with_icon(brand::icon(dark_mode))
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([820.0, 560.0]),
         ..Default::default()
@@ -120,7 +123,7 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             Ok(Box::new(ui::ParaChatApp::new(
-                cc, data_dir, profile, server,
+                cc, data_dir, profile, server, dark_mode,
             )))
         }),
     )
