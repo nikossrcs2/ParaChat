@@ -254,18 +254,12 @@ struct LargePasteSummary: View {
     var onClear: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("\(label) pasted (\(value.count) characters)").font(.footnote)
-                Spacer()
-                Button("Clear") { onClear() }.font(.footnote)
-            }
-            Text("\(String(value.prefix(16)))…\(String(value.suffix(8)))")
-                .font(.system(.footnote, design: .monospaced))
+            // Full value as chunked, scrollable text (SecretBox) so the
+            // paste visibly landed; the editable field is replaced above
+            // the length threshold.
+            SecretBox(label: "\(label) pasted (\(value.count) characters)", value: value)
+            Button("Clear") { onClear() }.font(.footnote)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground))
-        .cornerRadius(8)
     }
 }
 

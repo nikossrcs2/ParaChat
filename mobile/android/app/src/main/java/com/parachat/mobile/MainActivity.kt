@@ -54,7 +54,6 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -562,6 +561,7 @@ private fun PinGateScreen(
  */
 @Composable
 private fun CodeInputField(label: String, value: String, onValueChange: (String) -> Unit) {
+    val clipboard = LocalClipboardManager.current
     if (value.length <= 2000) {
         OutlinedTextField(
             value = value, onValueChange = onValueChange,
@@ -569,17 +569,15 @@ private fun CodeInputField(label: String, value: String, onValueChange: (String)
             singleLine = true, modifier = Modifier.fillMaxWidth()
         )
     } else {
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text("$label pasted (${value.length} characters)", style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "${value.take(16)}…${value.takeLast(8)}",
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                TextButton(onClick = { onValueChange("") }) { Text("Clear") }
-            }
-        }
+        // Show the full value as chunked, scrollable text (short lines only,
+        // so layout never sees one giant line) instead of hiding it behind
+        // a head/tail summary — the paste must visibly have landed.
+        SecretBox(
+            label = "$label pasted (${value.length} characters)",
+            value = value,
+            onCopy = { clipboard.setText(AnnotatedString(value)) }
+        )
+        TextButton(onClick = { onValueChange("") }) { Text("Clear") }
     }
 }
 
@@ -748,7 +746,7 @@ private fun CreateOrLinkScreen(
         Spacer(Modifier.height(16.dp))
         val ready = !busy && pin.length >= MIN_PIN && pin == confirm && server.isNotBlank() &&
             profileName.isNotBlank() &&
-            (!linking || (code.isNotBlank() && key.isNotBlank()))
+            (!linking || (code.isNotBlank() && (key.isNotBlank() || code.contains("key="))))
         Button(enabled = ready, onClick = {
             onSubmit(profileName.trim(), server.trim(), code.trim(), key.trim(), pin)
         }) {
