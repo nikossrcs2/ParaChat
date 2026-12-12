@@ -245,6 +245,30 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
+/// Bounded display for huge pasted/scanned secrets: the full value stays
+/// in state for submission, the field itself never lays out tens of
+/// thousands of characters.
+struct LargePasteSummary: View {
+    let label: String
+    let value: String
+    var onClear: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("\(label) pasted (\(value.count) characters)").font(.footnote)
+                Spacer()
+                Button("Clear") { onClear() }.font(.footnote)
+            }
+            Text("\(String(value.prefix(16)))…\(String(value.suffix(8)))")
+                .font(.system(.footnote, design: .monospaced))
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(8)
+    }
+}
+
 struct SecretBox: View {
     let label: String
     let value: String
@@ -409,13 +433,21 @@ struct CreateLinkView: View {
                 if linking {
                     Text("Join an existing account with a one-time PCL1 link code + key generated on another device (desktop GUI Identity → Device link, or `parachat device export`).")
                         .font(.body)
-                    TextField("Link code (PCL1-…)", text: $code)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                    TextField("Link key (64 hex)", text: $key)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+                    if code.count <= 2000 {
+                        TextField("Link code (PCL1-…)", text: $code)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                    } else {
+                        LargePasteSummary(label: "Link code", value: code) { code = "" }
+                    }
+                    if key.count <= 2000 {
+                        TextField("Link key (64 hex)", text: $key)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    } else {
+                        LargePasteSummary(label: "Link key", value: key) { key = "" }
+                    }
                     Button("Scan QR code") {
                         Task {
                             let granted = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in

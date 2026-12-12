@@ -54,6 +54,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -552,6 +553,36 @@ private fun PinGateScreen(
     }
 }
 
+/**
+ * Text field for potentially huge pasted/scanned secrets (link codes).
+ * Compose crashes ("Can't represent a size of N in Constraints") when a
+ * single-line field lays out a tens-of-thousands-of-characters string, so
+ * beyond a sane length the value is shown as a bounded summary instead —
+ * the full string stays in state and is submitted unchanged.
+ */
+@Composable
+private fun CodeInputField(label: String, value: String, onValueChange: (String) -> Unit) {
+    if (value.length <= 2000) {
+        OutlinedTextField(
+            value = value, onValueChange = onValueChange,
+            label = { Text(label) },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+    } else {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text("$label pasted (${value.length} characters)", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "${value.take(16)}…${value.takeLast(8)}",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                TextButton(onClick = { onValueChange("") }) { Text("Clear") }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CreateOrLinkScreen(
     linking: Boolean,
@@ -670,17 +701,9 @@ private fun CreateOrLinkScreen(
                 style = MaterialTheme.typography.bodyMedium
             )
             Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = code, onValueChange = { code = it },
-                label = { Text("Link code (PCL1-…)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
+            CodeInputField(label = "Link code (PCL1-…)", value = code, onValueChange = { code = it })
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = key, onValueChange = { key = it },
-                label = { Text("Link key (64 hex)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
+            CodeInputField(label = "Link key (64 hex)", value = key, onValueChange = { key = it })
             Spacer(Modifier.height(8.dp))
             Button(onClick = { cameraPermission.launch(Manifest.permission.CAMERA) }) {
                 Text("Scan QR code")
