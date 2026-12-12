@@ -154,18 +154,29 @@ fun JSONObject.toGroupInfo() = GroupInfo(
     } ?: emptyList(),
 )
 
+/**
+ * org.json's optString coerces JSON null to the literal string "null", so
+ * nullable fields must go through isNull() first — otherwise "null" leaks
+ * through as a real value (e.g. every direct message parsed with
+ * group == "null" and was filtered out of the chat view entirely).
+ */
+private fun JSONObject.optNullableString(name: String): String? {
+    if (!has(name) || isNull(name)) return null
+    return optString(name).ifEmpty { null }
+}
+
 fun JSONObject.toHistoryInfo() = HistoryInfo(
     at = optLong("at", 0),
     sentAt = optLong("sent_at", 0),
     from = optString("from"),
-    to = optString("to").ifEmpty { null },
-    group = optString("group").ifEmpty { null },
+    to = optNullableString("to"),
+    group = optNullableString("group"),
     text = optString("text"),
     outgoing = optBoolean("outgoing", false),
-    warning = optString("warning").ifEmpty { null },
-    fileName = optString("file_name").ifEmpty { null },
+    warning = optNullableString("warning"),
+    fileName = optNullableString("file_name"),
     fileSize = if (has("file_size") && !isNull("file_size")) optLong("file_size") else null,
-    fileAttachment = optString("file_attachment").ifEmpty { null },
+    fileAttachment = optNullableString("file_attachment"),
 )
 
 fun JSONObject.toDeviceInfo() = DeviceInfo(
