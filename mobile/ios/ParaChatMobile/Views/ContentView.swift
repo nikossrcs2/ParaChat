@@ -100,6 +100,54 @@ func parseLinkQr(_ raw: String) -> (code: String, key: String)? {
     return (code, key)
 }
 
+struct LinkQrPart {
+    let sid: String
+    let index: Int
+    let total: Int
+    let data: String
+}
+
+func parseLinkQrPart(_ raw: String) -> LinkQrPart? {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard text.hasPrefix("parachat://linkqr/v1?"),
+          let query = text.split(separator: "?", maxSplits: 1).last else { return nil }
+    var sid: String?
+    var part: String?
+    var data: String?
+    for pair in query.split(separator: "&") {
+        let parts = pair.split(separator: "=", maxSplits: 1)
+        guard parts.count == 2 else { continue }
+        switch parts[0] {
+        case "sid": sid = String(parts[1])
+        case "part": part = String(parts[1])
+        case "data": data = String(parts[1])
+        default: break
+        }
+    }
+    guard let sid, let part, let data else { return nil }
+    let indexTotal = part.split(separator: "/")
+    guard indexTotal.count == 2,
+          let index = Int(indexTotal[0]), let total = Int(indexTotal[1]),
+          index >= 1, total >= 1, index <= total else { return nil }
+    return LinkQrPart(sid: sid, index: index - 1, total: total, data: data)
+}
+
+func assembleLinkQr(parts: [Int: String], total: Int) -> String? {
+    guard parts.count >= total else { return nil }
+    var bytes = [UInt8]()
+    for index in 0..<total {
+        guard let hexChunk = parts[index], hexChunk.count.isMultiple(of: 2) else { return nil }
+        var i = hexChunk.startIndex
+        while i < hexChunk.endIndex {
+            let j = hexChunk.index(i, offsetBy: 2)
+            guard let byte = UInt8(hexChunk[i..<j], radix: 16) else { return nil }
+            bytes.append(byte)
+            i = j
+        }
+    }
+    return String(bytes: bytes, encoding: .utf8)
+}
+
 struct QRScannerView: UIViewRepresentable {
     var onResult: (String) -> Void
 
@@ -118,7 +166,8 @@ final class ScannerUIView: UIView, AVCaptureMetadataOutputObjectsDelegate {
     var onResult: ((String) -> Void)?
     private let session = AVCaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
-    private var didResult = false
+    private var lastRaw: String?
+    private var lastAt: Date?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -159,13 +208,17 @@ final class ScannerUIView: UIView, AVCaptureMetadataOutputObjectsDelegate {
         didOutput objects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !didResult,
-              let object = objects.first as? AVMetadataMachineReadableCodeObject,
+        guard let object = objects.first as? AVMetadataMachineReadableCodeObject,
               let raw = object.stringValue else { return }
-        didResult = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.session.stopRunning()
+        // Multi-part links scan several codes in a row: forward each new
+        // code (throttling repeats of the one still in view) and let the
+        // caller decide when the set is complete.
+        let now = Date()
+        if raw == lastRaw, let lastAt, now.timeIntervalSince(lastAt) < 1.5 {
+            return
         }
+        lastRaw = raw
+        lastAt = now
         onResult?(raw)
     }
 }
@@ -308,6 +361,9 @@ struct CreateLinkView: View {
     @State private var confirm = ""
     @State private var scanning = false
     @State private var scanError: String?
+    @State private var scanSid: String?
+    @State private var scanTotal = 0
+    @State private var scanParts: [Int: String] = [:]
 
     var body: some View {
         ScrollView {
@@ -402,17 +458,60 @@ struct CreateLinkView: View {
             .padding(24)
         }
         .sheet(isPresented: $scanning) {
-            QRScannerView { raw in
-                scanning = false
-                if let parsed = parseLinkQr(raw) {
-                    code = parsed.code
-                    if !parsed.key.isEmpty { key = parsed.key }
-                    scanError = nil
-                } else {
-                    scanError = "That QR code is not a ParaChat device-link code."
+            ZStack {
+                QRScannerView { raw in
+                    if let part = parseLinkQrPart(raw) {
+                        if scanSid != part.sid {
+                            scanSid = part.sid
+                            scanTotal = part.total
+                            scanParts = [:]
+                        }
+                        scanParts[part.index] = part.data
+                        if let inner = assembleLinkQr(parts: scanParts, total: part.total),
+                           let parsed = parseLinkQr(inner) {
+                            code = parsed.code
+                            if !parsed.key.isEmpty { key = parsed.key }
+                            scanError = nil
+                            scanSid = nil
+                            scanParts = [:]
+                            scanTotal = 0
+                            scanning = false
+                        }
+                    } else {
+                        scanning = false
+                        if let parsed = parseLinkQr(raw) {
+                            code = parsed.code
+                            if !parsed.key.isEmpty { key = parsed.key }
+                            scanError = nil
+                        } else {
+                            scanError = "That QR code is not a ParaChat device-link code."
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button("Cancel") {
+                            scanning = false
+                            scanSid = nil
+                            scanParts = [:]
+                            scanTotal = 0
+                        }
+                        .padding()
+                    }
+                    Spacer()
+                    if scanSid != nil {
+                        Text("Captured \(scanParts.count) of \(scanTotal) parts — keep scanning")
+                            .font(.headline)
+                            .padding(8)
+                            .background(Color.black.opacity(0.55))
+                            .foregroundColor(.white)
+                            .cornerRadius(8)
+                            .padding(.bottom, 32)
+                    }
                 }
             }
-            .ignoresSafeArea()
         }
     }
 }
@@ -763,6 +862,8 @@ struct IdentityView: View {
     @EnvironmentObject var model: MobileModel
     @State private var linkCode: String?
     @State private var linkKey: String?
+    @State private var qrParts: [String] = []
+    @State private var qrPartIndex = 0
     @State private var devices: [DeviceInfo] = []
     @State private var confirmUnlink: String?
 
@@ -798,6 +899,8 @@ struct IdentityView: View {
                                 if let pair = await model.exportLink() {
                                     linkCode = pair.code
                                     linkKey = pair.key
+                                    qrParts = await model.linkQrParts(code: pair.code, key: pair.key)
+                                    qrPartIndex = 0
                                 }
                             }
                         }
@@ -815,23 +918,39 @@ struct IdentityView: View {
                             .foregroundColor(.red)
                         SecretBox(label: "1 · Link code", value: linkCode)
                         SecretBox(label: "2 · Link key", value: linkKey)
-                        let uri = "parachat://link/v1?code=\(linkCode)&key=\(linkKey)"
-                        if let image = qrImage(for: uri) {
-                            Text("Scan with ParaChat mobile (Link a device → Scan QR code):")
-                                .font(.footnote)
-                            Image(uiImage: image)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 220, height: 220)
-                        } else {
-                            Text("This link is too large for a single QR code — copy the code and key as text instead.")
-                                .font(.footnote)
-                                .foregroundColor(.red)
+                        if !qrParts.isEmpty {
+                            let partUri = qrParts[min(qrPartIndex, qrParts.count - 1)]
+                            if qrParts.count > 1 {
+                                Text("Part \(qrPartIndex + 1) of \(qrParts.count) — auto-advances. Scan each code; the other device keeps scanning until all parts are captured.")
+                                    .font(.footnote)
+                            } else {
+                                Text("Scan with ParaChat mobile (Link a device → Scan QR code):")
+                                    .font(.footnote)
+                            }
+                            if let image = qrImage(for: partUri) {
+                                Image(uiImage: image)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 220, height: 220)
+                                    .task(id: qrParts) {
+                                        while qrParts.count > 1 && !Task.isCancelled {
+                                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                            if Task.isCancelled { break }
+                                            qrPartIndex = (qrPartIndex + 1) % qrParts.count
+                                        }
+                                    }
+                            } else {
+                                Text("Could not render this QR part — copy the code and key as text instead.")
+                                    .font(.footnote)
+                                    .foregroundColor(.red)
+                            }
                         }
                         Button("Done - clear code and key from screen") {
                             self.linkCode = nil
                             self.linkKey = nil
+                            self.qrParts = []
+                            self.qrPartIndex = 0
                         }
                     }
                     Text("Linked devices").font(.headline)

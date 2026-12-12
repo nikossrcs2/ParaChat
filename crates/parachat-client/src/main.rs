@@ -564,7 +564,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let uri = app::device_link_uri(&exported.code, &exported.key);
                 match parachat_client::qr::print_qr(&uri) {
                     Ok(()) => println!("Scan this QR with the mobile app (Link a device → Scan QR), or paste the URI above."),
-                    Err(err) => eprintln!("(link is too large for a single QR code: {err:#}; use the code + key text)"),
+                    Err(err) => {
+                        let parts = app::device_link_qr_parts(&exported.code, &exported.key);
+                        eprintln!("(link too large for a single QR code: {err:#} — printing {} parts; scan each with the mobile app, it keeps scanning until all parts are captured)", parts.parts.len());
+                        for (index, part) in parts.parts.iter().enumerate() {
+                            println!("--- part {} of {} ---", index + 1, parts.parts.len());
+                            parachat_client::qr::print_qr(part)?;
+                        }
+                    }
                 }
             }
             DeviceCommand::Import {

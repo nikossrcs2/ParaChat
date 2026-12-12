@@ -137,6 +137,10 @@ pub struct ParaChatApp {
     qr_uri: Option<String>,
     qr_title: String,
     qr_hint: String,
+    /// Multi-part link QRs being presented one at a time (auto-advancing).
+    qr_parts: Vec<String>,
+    qr_part: usize,
+    qr_part_since: Instant,
 
     group_name: String,
     group_members: String,
@@ -216,6 +220,9 @@ impl ParaChatApp {
             qr_uri: None,
             qr_title: "QR code".into(),
             qr_hint: "Display/import only — there is no camera access.".into(),
+            qr_parts: Vec::new(),
+            qr_part: 0,
+            qr_part_since: Instant::now(),
             group_name: String::new(),
             group_members: String::new(),
             group_member_uid: String::new(),
@@ -1734,12 +1741,27 @@ impl ParaChatApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("Show link QR").clicked() {
+                        let parts = parachat_client::app::device_link_qr_parts(&code, &key);
                         self.qr_title = "Device link QR".into();
-                        self.qr_hint =
-                            "Scan with ParaChat mobile (Link a device → Scan QR code), or \
-                             paste the URI into the link-code field on another device."
-                                .into();
-                        self.qr_uri = Some(parachat_client::app::device_link_uri(&code, &key));
+                        if parts.parts.len() == 1 {
+                            self.qr_hint =
+                                "Scan with ParaChat mobile (Link a device → Scan QR code), or \
+                                 paste the URI into the link-code field on another device."
+                                    .into();
+                            self.qr_parts.clear();
+                            self.qr_uri = parts.parts.into_iter().next();
+                        } else {
+                            self.qr_hint = format!(
+                                "This link is split into {} QR codes. Scan each one with \
+                                 ParaChat mobile (Link a device → Scan QR code) — it keeps \
+                                 scanning until all parts are captured. Codes auto-advance.",
+                                parts.parts.len()
+                            );
+                            self.qr_part = 0;
+                            self.qr_part_since = Instant::now();
+                            self.qr_uri = parts.parts.first().cloned();
+                            self.qr_parts = parts.parts;
+                        }
                     }
                     if ui.button("Done - clear code and key from screen").clicked() {
                         self.link_code = None;
@@ -2027,11 +2049,22 @@ impl ParaChatApp {
     }
 
     fn qr_window(&mut self, ctx: &egui::Context) {
+        // Multi-part link QRs auto-advance so a phone can scan each part in
+        // sequence without touching this screen.
+        let multi = !self.qr_parts.is_empty() && self.qr_title == "Device link QR";
+        if multi && self.qr_part_since.elapsed() >= Duration::from_millis(1800) {
+            self.qr_part = (self.qr_part + 1) % self.qr_parts.len();
+            self.qr_uri = self.qr_parts.get(self.qr_part).cloned();
+            self.qr_part_since = Instant::now();
+        }
         let Some(uri) = self.qr_uri.clone() else {
             return;
         };
         let title = self.qr_title.clone();
         let hint = self.qr_hint.clone();
+        let part_index = self.qr_part;
+        let part_total = self.qr_parts.len();
+        let mut nav: Option<i32> = None;
         let mut open = true;
         egui::Window::new(title)
             .open(&mut open)
@@ -2055,13 +2088,34 @@ impl ParaChatApp {
                         );
                     }
                 }
+                if multi {
+                    ui.horizontal(|ui| {
+                        if ui.button("‹ Prev").clicked() {
+                            nav = Some(-1);
+                        }
+                        ui.label(format!("Part {} of {}", part_index + 1, part_total));
+                        if ui.button("Next ›").clicked() {
+                            nav = Some(1);
+                        }
+                    });
+                }
                 ui.label(RichText::new(&uri).small().monospace());
                 if ui.button("Copy URI").clicked() {
                     ui.ctx().copy_text(uri.clone());
                 }
             });
+        if let Some(dir) = nav {
+            if multi && !self.qr_parts.is_empty() {
+                let len = self.qr_parts.len() as i32;
+                self.qr_part = ((self.qr_part as i32 + dir).rem_euclid(len)) as usize;
+                self.qr_uri = self.qr_parts.get(self.qr_part).cloned();
+                self.qr_part_since = Instant::now();
+            }
+        }
         if !open {
             self.qr_uri = None;
+            self.qr_parts.clear();
+            self.qr_part = 0;
         }
     }
 

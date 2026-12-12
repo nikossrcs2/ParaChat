@@ -552,6 +552,9 @@ private fun CreateOrLinkScreen(
     var confirm by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(false) }
     var scanError by remember { mutableStateOf<String?>(null) }
+    var scanSid by remember { mutableStateOf<String?>(null) }
+    var scanTotal by remember { mutableIntStateOf(0) }
+    var scanParts by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
     val cameraPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -564,20 +567,52 @@ private fun CreateOrLinkScreen(
     if (scanning) {
         QrScannerScreen(
             onResult = { raw ->
-                scanning = false
-                val parsed = parseLinkQr(raw)
-                if (parsed != null) {
-                    code = parsed.first
-                    if (parsed.second.isNotEmpty()) key = parsed.second
-                    scanError = null
+                val part = parseLinkQrPart(raw)
+                if (part != null) {
+                    if (scanSid != part.sid) {
+                        scanSid = part.sid
+                        scanTotal = part.total
+                        scanParts = emptyMap()
+                    }
+                    val updated = scanParts + (part.index to part.data)
+                    scanParts = updated
+                    val assembled = assembleLinkQr(updated, part.total)
+                    val parsed = assembled?.let { parseLinkQr(it) }
+                    if (parsed != null) {
+                        code = parsed.first
+                        if (parsed.second.isNotEmpty()) key = parsed.second
+                        scanError = null
+                        scanSid = null
+                        scanParts = emptyMap()
+                        scanTotal = 0
+                        scanning = false
+                    }
                 } else {
-                    scanError = "That QR code is not a ParaChat device-link code."
+                    scanning = false
+                    val parsed = parseLinkQr(raw)
+                    if (parsed != null) {
+                        code = parsed.first
+                        if (parsed.second.isNotEmpty()) key = parsed.second
+                        scanError = null
+                    } else {
+                        scanError = "That QR code is not a ParaChat device-link code."
+                    }
                 }
             },
-            onCancel = { scanning = false },
+            onCancel = {
+                scanning = false
+                scanSid = null
+                scanParts = emptyMap()
+                scanTotal = 0
+            },
             onError = { message ->
                 scanning = false
                 scanError = message
+            },
+            progressText = if (scanSid != null) {
+                "Captured ${scanParts.size} of $scanTotal parts — keep scanning"
+            } else {
+                null
             }
         )
         return
@@ -703,6 +738,48 @@ private fun parseLinkQr(text: String): Pair<String, String>? {
     return resolvedCode to key
 }
 
+private data class LinkQrPart(val sid: String, val index: Int, val total: Int, val data: String)
+
+private fun parseLinkQrPart(text: String): LinkQrPart? {
+    val query = text.trim().removePrefix("parachat://linkqr/v1?")
+    if (query == text.trim()) return null
+    var sid: String? = null
+    var part: String? = null
+    var data: String? = null
+    for (pair in query.split('&')) {
+        val parts = pair.split('=', limit = 2)
+        if (parts.size == 2) {
+            when (parts[0]) {
+                "sid" -> sid = parts[1]
+                "part" -> part = parts[1]
+                "data" -> data = parts[1]
+            }
+        }
+    }
+    val indexTotal = part?.split('/') ?: return null
+    if (indexTotal.size != 2) return null
+    val index = indexTotal[0].toIntOrNull() ?: return null
+    val total = indexTotal[1].toIntOrNull() ?: return null
+    if (index < 1 || total < 1 || index > total) return null
+    return LinkQrPart(sid ?: return null, index - 1, total, data ?: return null)
+}
+
+private fun assembleLinkQr(parts: Map<Int, String>, total: Int): String? {
+    if (parts.size < total || (0 until total).any { it !in parts }) return null
+    val bytes = mutableListOf<Byte>()
+    for (index in 0 until total) {
+        val hexChunk = parts[index] ?: return null
+        if (hexChunk.length % 2 != 0) return null
+        for (i in hexChunk.indices step 2) {
+            val hi = Character.digit(hexChunk[i], 16)
+            val lo = Character.digit(hexChunk[i + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            bytes.add(((hi shl 4) + lo).toByte())
+        }
+    }
+    return bytes.toByteArray().toString(Charsets.UTF_8)
+}
+
 private fun qrBitmap(text: String, size: Int = 640): Bitmap? = try {
     val hints = mapOf(
         EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
@@ -729,6 +806,7 @@ private fun QrScannerScreen(
     onResult: (String) -> Unit,
     onCancel: () -> Unit,
     onError: (String) -> Unit,
+    progressText: String? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = context as ComponentActivity
@@ -741,9 +819,14 @@ private fun QrScannerScreen(
             BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
         )
     }
-    var handled by remember { mutableStateOf(false) }
+    // Multi-part links keep the scanner open across QRs: suppress repeats
+    // of the same code within a short window instead of stopping outright.
+    var lastRaw by remember { mutableStateOf<String?>(null) }
+    var lastAt by remember { mutableLongStateOf(0L) }
+    val providerHolder = remember { mutableStateOf<ProcessCameraProvider?>(null) }
     DisposableEffect(Unit) {
         onDispose {
+            providerHolder.value?.unbindAll()
             scanner.close()
             executor.shutdown()
         }
@@ -766,10 +849,6 @@ private fun QrScannerScreen(
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
             analysis.setAnalyzer(executor) { imageProxy ->
-                if (handled) {
-                    imageProxy.close()
-                    return@setAnalyzer
-                }
                 val mediaImage = imageProxy.image
                 if (mediaImage == null) {
                     imageProxy.close()
@@ -779,14 +858,18 @@ private fun QrScannerScreen(
                 scanner.process(input)
                     .addOnSuccessListener { barcodes ->
                         val raw = barcodes.firstOrNull()?.rawValue
-                        if (raw != null && !handled) {
-                            handled = true
-                            provider.unbindAll()
-                            onResult(raw)
+                        if (raw != null) {
+                            val now = System.currentTimeMillis()
+                            if (raw != lastRaw || now - lastAt > 1500L) {
+                                lastRaw = raw
+                                lastAt = now
+                                onResult(raw)
+                            }
                         }
                     }
                     .addOnCompleteListener { imageProxy.close() }
             }
+            providerHolder.value = provider
             provider.unbindAll()
             provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
         } catch (e: Exception) {
@@ -803,6 +886,14 @@ private fun QrScannerScreen(
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            if (progressText != null) {
+                Text(
+                    progressText,
+                    color = androidx.compose.ui.graphics.Color.White,
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             Text(
                 "Point at a ParaChat device-link QR code",
                 color = androidx.compose.ui.graphics.Color.White,
@@ -1201,6 +1292,8 @@ private fun IdentityScreen(
 ) {
     var linkCode by remember { mutableStateOf<String?>(null) }
     var linkKey by remember { mutableStateOf<String?>(null) }
+    var qrParts by remember { mutableStateOf<List<String>>(emptyList()) }
+    var qrPartIndex by remember { mutableIntStateOf(0) }
     var devices by remember { mutableStateOf<List<DeviceInfo>>(emptyList()) }
     var confirmUnlink by remember { mutableStateOf<String?>(null) }
     Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
@@ -1248,8 +1341,23 @@ private fun IdentityScreen(
                 onClick = {
                     run {
                         val data = withContext(Dispatchers.IO) { core.callObject("export_link") }
-                        linkCode = data.optString("code")
-                        linkKey = data.optString("key")
+                        val generatedCode = data.optString("code")
+                        val generatedKey = data.optString("key")
+                        linkCode = generatedCode
+                        linkKey = generatedKey
+                        val partsData = withContext(Dispatchers.IO) {
+                            core.callObject(
+                                "link_qr_parts",
+                                JSONObject().put("code", generatedCode).put("key", generatedKey)
+                            )
+                        }
+                        val arr = partsData.optJSONArray("parts")
+                        qrParts = if (arr != null) {
+                            (0 until arr.length()).map { arr.optString(it) }
+                        } else {
+                            emptyList()
+                        }
+                        qrPartIndex = 0
                     }
                 }
             ) { Text("Generate link code") }
@@ -1276,26 +1384,45 @@ private fun IdentityScreen(
             Spacer(Modifier.height(8.dp))
             SecretBox("2 · Link key", linkKey ?: "", onCopy = { onCopy(linkKey ?: "") })
             Spacer(Modifier.height(8.dp))
-            val linkUri = "parachat://link/v1?code=$linkCode&key=$linkKey"
-            val qr = remember(linkCode, linkKey) { qrBitmap(linkUri) }
-            if (qr != null) {
-                Text("Scan with ParaChat mobile (Link a device → Scan QR code):", style = MaterialTheme.typography.bodySmall)
+            if (qrParts.isNotEmpty()) {
+                LaunchedEffect(qrParts) {
+                    while (qrParts.size > 1) {
+                        delay(1800)
+                        qrPartIndex = (qrPartIndex + 1) % qrParts.size
+                    }
+                }
+                val partUri = qrParts[qrPartIndex.coerceIn(0, qrParts.lastIndex)]
+                val qr = remember(partUri) { qrBitmap(partUri) }
+                if (qrParts.size > 1) {
+                    Text(
+                        "Part ${qrPartIndex + 1} of ${qrParts.size} — auto-advances. Scan each code; the other device keeps scanning until all parts are captured.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    Text("Scan with ParaChat mobile (Link a device → Scan QR code):", style = MaterialTheme.typography.bodySmall)
+                }
                 Spacer(Modifier.height(6.dp))
-                Image(
-                    bitmap = qr.asImageBitmap(),
-                    contentDescription = "Device link QR code",
-                    modifier = Modifier.size(220.dp)
-                )
-                Spacer(Modifier.height(8.dp))
-            } else {
-                Text(
-                    "This link is too large for a single QR code — copy the code and key as text instead.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
+                if (qr != null) {
+                    Image(
+                        bitmap = qr.asImageBitmap(),
+                        contentDescription = "Device link QR code",
+                        modifier = Modifier.size(220.dp)
+                    )
+                } else {
+                    Text(
+                        "Could not render this QR part — copy the code and key as text instead.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
             }
-            Button(onClick = { linkCode = null; linkKey = null }) {
+            Button(onClick = {
+                linkCode = null
+                linkKey = null
+                qrParts = emptyList()
+                qrPartIndex = 0
+            }) {
                 Text("Done — clear code and key from screen")
             }
         }

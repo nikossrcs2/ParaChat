@@ -268,6 +268,114 @@ pub fn parse_device_link_uri(text: &str) -> Option<(String, String)> {
     Some((code?, key.unwrap_or_default()))
 }
 
+/// Inner-URI bytes per QR part for multi-part link QRs. The part URI wraps
+/// the chunk as hex (~2x), so 300 bytes of inner URI ≈ 640 QR characters:
+/// a mid-size QR a phone camera can read off a desktop screen reliably.
+pub const LINK_QR_CHUNK_BYTES: usize = 300;
+const LINK_QR_PART_PREFIX: &str = "parachat://linkqr/v1?";
+
+/// A multi-part link QR set: one session id binding the parts of a single
+/// export, and each part as a scannable URI.
+pub struct LinkQrParts {
+    pub sid: String,
+    pub parts: Vec<String>,
+}
+
+/// Split a full-preset link URI into numbered multi-part QR URIs of the
+/// form `parachat://linkqr/v1?sid=…&part=i/n&data=<hex chunk>`, where the
+/// chunks reassemble (in index order) into the inner link URI. A single
+/// part is returned when the URI fits in one chunk.
+pub fn device_link_qr_parts(code: &str, key: &str) -> LinkQrParts {
+    let inner = device_link_uri(code, key);
+    let bytes = inner.as_bytes();
+    let chunks: Vec<&[u8]> = bytes.chunks(LINK_QR_CHUNK_BYTES).collect();
+    let total = chunks.len().max(1);
+    let mut sid_seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut sid_seed);
+    let sid = hex::encode(&sid_seed[..4]);
+    let parts = chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            format!(
+                "{LINK_QR_PART_PREFIX}sid={sid}&part={}/{}&data={}",
+                index + 1,
+                total,
+                hex::encode(chunk)
+            )
+        })
+        .collect();
+    LinkQrParts { sid, parts }
+}
+
+/// One parsed `parachat://linkqr/v1?…` part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkQrPart {
+    pub sid: String,
+    /// 0-based part index.
+    pub index: usize,
+    pub total: usize,
+    /// Hex-encoded chunk of the inner link URI.
+    pub data: String,
+}
+
+pub fn parse_link_qr_part(text: &str) -> Option<LinkQrPart> {
+    let query = text.trim().strip_prefix(LINK_QR_PART_PREFIX)?;
+    let (mut sid, mut part, mut data) = (None, None, None);
+    for pair in query.split('&') {
+        if let Some((name, value)) = pair.split_once('=') {
+            match name {
+                "sid" => sid = Some(value.to_string()),
+                "part" => part = Some(value.to_string()),
+                "data" => data = Some(value.to_string()),
+                _ => {}
+            }
+        }
+    }
+    let (sid, part, data) = (sid?, part?, data?);
+    let (index, total) = part.split_once('/')?;
+    let index: usize = index.parse().ok()?;
+    let total: usize = total.parse().ok()?;
+    if index == 0 || total == 0 || index > total {
+        return None;
+    }
+    Some(LinkQrPart {
+        sid,
+        index: index - 1,
+        total,
+        data,
+    })
+}
+
+/// Reassemble a complete inner link URI from collected parts (any order,
+/// duplicates allowed), or `None` if the set is incomplete/inconsistent.
+pub fn assemble_link_qr_parts(parts: &[LinkQrPart]) -> Option<String> {
+    let first = parts.first()?;
+    if parts
+        .iter()
+        .any(|p| p.sid != first.sid || p.total != first.total)
+    {
+        return None;
+    }
+    let mut ordered: Vec<String> = vec![String::new(); first.total];
+    let mut seen = vec![false; first.total];
+    for part in parts {
+        if part.index >= first.total {
+            return None;
+        }
+        ordered[part.index] = part.data.clone();
+        seen[part.index] = true;
+    }
+    if seen.iter().any(|s| !s) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for chunk in ordered {
+        bytes.extend_from_slice(&hex::decode(chunk).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Create a one-time link code for another device/profile of this account.
 /// The linked device gets fresh device keys, its own mailbox and its own
 /// relay credential (registered with a master-signed request), keeps this
@@ -354,21 +462,49 @@ pub async fn import_device_link(
              from an existing device instead (the old format was never registered with the relay)"
         );
     }
-    // QR/paste form: a parachat://link/v1 URI carries both halves; an
-    // explicit key argument still works for the bare PCL1- form.
-    let (code_owned, key_owned, code, link_key_hex) =
-        if let Some((uri_code, uri_key)) = parse_device_link_uri(code_text) {
-            (uri_code, uri_key, "", "")
-        } else {
-            (String::new(), String::new(), code_text, link_key_hex)
-        };
-    let code = if code.is_empty() {
-        code_owned.as_str()
+    // QR/paste forms: a parachat://link/v1 URI carries both halves, and a
+    // whitespace-separated set of parachat://linkqr/v1 parts (scanned one
+    // by one on mobile, then joined) reassembles into that URI. An explicit
+    // key argument still works for the bare PCL1- form.
+    let (mut owned_code, mut owned_key) = (String::new(), String::new());
+    if code_text.contains(LINK_QR_PART_PREFIX) {
+        let parts: Vec<LinkQrPart> = code_text
+            .split_whitespace()
+            .filter_map(parse_link_qr_part)
+            .collect();
+        if parts.is_empty() {
+            bail!("no valid multi-part link QR codes found");
+        }
+        match assemble_link_qr_parts(&parts) {
+            Some(inner) => {
+                if let Some((uri_code, uri_key)) = parse_device_link_uri(&inner) {
+                    owned_code = uri_code;
+                    owned_key = uri_key;
+                }
+            }
+            None => {
+                let distinct: std::collections::BTreeSet<usize> =
+                    parts.iter().map(|p| p.index).collect();
+                bail!(
+                    "incomplete multi-part link QR: have {} of {} parts (session {}) — \
+                     scan the remaining QR codes",
+                    distinct.len(),
+                    parts[0].total,
+                    parts[0].sid
+                );
+            }
+        }
+    } else if let Some((uri_code, uri_key)) = parse_device_link_uri(code_text) {
+        owned_code = uri_code;
+        owned_key = uri_key;
+    }
+    let code = if owned_code.is_empty() {
+        code_text
     } else {
-        code
+        owned_code.as_str()
     };
     let link_key_hex = if link_key_hex.trim().is_empty() {
-        key_owned.as_str()
+        owned_key.as_str()
     } else {
         link_key_hex
     };
@@ -2306,8 +2442,36 @@ pub fn wipe(bytes: &mut [u8; 32]) {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_input_path;
+    use super::{
+        assemble_link_qr_parts, clean_input_path, device_link_qr_parts, parse_device_link_uri,
+        parse_link_qr_part,
+    };
     use std::path::Path;
+
+    #[test]
+    fn link_qr_parts_roundtrip_out_of_order() {
+        let code = format!("PCL1-{}", "ab".repeat(900));
+        let key = "cd".repeat(32);
+        let parts = device_link_qr_parts(&code, &key);
+        assert!(
+            parts.parts.len() > 1,
+            "long link splits into multiple parts"
+        );
+        let parsed: Vec<_> = parts
+            .parts
+            .iter()
+            .map(|p| parse_link_qr_part(p).expect("part parses"))
+            .collect();
+        assert!(parsed
+            .iter()
+            .all(|p| p.sid == parts.sid && p.total == parts.parts.len()));
+        // Incomplete set does not assemble.
+        assert!(assemble_link_qr_parts(&parsed[..parsed.len() - 1]).is_none());
+        let mut shuffled = parsed.clone();
+        shuffled.reverse();
+        let inner = assemble_link_qr_parts(&shuffled).expect("assembles");
+        assert_eq!(parse_device_link_uri(&inner), Some((code, key)));
+    }
 
     #[test]
     fn pasted_paths_lose_surrounding_quotes() {

@@ -235,6 +235,14 @@ final class MobileModel: ObservableObject {
         }
     }
 
+    func linkQrParts(code: String, key: String) async -> [String] {
+        let parts: [String]? = await run { (core: MobileCore) -> [String] in
+            let dict = try core.callObject("link_qr_parts", ["code": code, "key": key])
+            return dict["parts"] as? [String] ?? []
+        }
+        return parts ?? []
+    }
+
     func listDevices() async -> [DeviceInfo]? {
         await run { core in
             try core.callArrayDecoded("list_devices")

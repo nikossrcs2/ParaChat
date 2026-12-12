@@ -345,6 +345,16 @@ fn handle(core: &mut Core, method: &str, req: &Value) -> Result<Value> {
             let exported = app::export_device_link(client)?;
             Ok(json!({ "code": exported.code, "key": exported.key }))
         }
+        "link_qr_parts" => {
+            let code = req_str(req, "code")?.to_string();
+            let key = req_str(req, "key")?.to_string();
+            let parts = app::device_link_qr_parts(&code, &key);
+            Ok(json!({
+                "sid": parts.sid,
+                "total": parts.parts.len(),
+                "parts": parts.parts,
+            }))
+        }
         "import_link" => {
             if core.client.is_some() {
                 bail!("a profile is already open; lock it before linking");
