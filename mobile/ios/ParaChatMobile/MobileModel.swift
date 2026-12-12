@@ -28,7 +28,6 @@ struct DevicesListResult: Decodable {
 @MainActor
 final class MobileModel: ObservableObject {
     static let defaultServer = "https://parachatrelay.tail1982df.ts.net"
-    static let profile = "main"
     static let minPinLength = 8
 
     let core: MobileCore
@@ -41,15 +40,38 @@ final class MobileModel: ObservableObject {
     @Published var busy = false
     @Published var error: String?
     @Published var tab: MainTab = .chats
-    @Published var serverUrl: String = MobileModel.defaultServer
+    @Published var serverUrl: String
+    /// Selected profile for unlock/create/link, mirroring the desktop
+    /// login screen. Persisted (with the relay) as the last-used pair.
+    @Published var profileName: String
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dataDir = support.appendingPathComponent("ParaChat", isDirectory: true)
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         self.core = MobileCore(dataDir: dataDir.path)
-        let profilePath = dataDir.appendingPathComponent("profiles/\(Self.profile).pc").path
-        self.phase = FileManager.default.fileExists(atPath: profilePath) ? .gate : .create
+        let defaults = UserDefaults.standard
+        self.profileName = defaults.string(forKey: "last_profile") ?? "main"
+        self.serverUrl = defaults.string(forKey: "last_server") ?? Self.defaultServer
+        let profilesDir = dataDir.appendingPathComponent("profiles").path
+        let known = (try? FileManager.default.contentsOfDirectory(atPath: profilesDir)) ?? []
+        let hasProfile = known.contains { $0.hasSuffix(".pc") }
+        self.phase = hasProfile ? .gate : .create
+    }
+
+    /// Profiles present in the app directory (desktop-style picker source).
+    func knownProfiles() -> [String] {
+        let dir = URL(fileURLWithPath: core.dataDir).appendingPathComponent("profiles").path
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return files.filter { $0.hasSuffix(".pc") }
+            .map { String($0.dropLast(3)) }
+            .sorted()
+    }
+
+    private func rememberSelection() {
+        let defaults = UserDefaults.standard
+        defaults.set(profileName, forKey: "last_profile")
+        defaults.set(serverUrl, forKey: "last_server")
     }
 
     private func run<T>(_ work: @escaping (MobileCore) throws -> T) async -> T? {
@@ -71,7 +93,7 @@ final class MobileModel: ObservableObject {
     func open(pin: String) async {
         guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
             try core.callDecoded("open", [
-                "profile": Self.profile,
+                "profile": self.profileName,
                 "data_dir": core.dataDir,
                 "server": self.serverUrl,
                 "pin": pin,
@@ -80,25 +102,28 @@ final class MobileModel: ObservableObject {
         enterMain(info)
     }
 
-    func create(server: String, pin: String) async {
+    func create(profile: String, server: String, pin: String) async {
+        profileName = profile
         serverUrl = server
         guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
             try core.callDecoded("init", [
-                "profile": Self.profile,
+                "profile": profile,
                 "data_dir": core.dataDir,
                 "server": server,
                 "pin": pin,
             ])
         }) else { return }
         account = info
+        rememberSelection()
         phase = .createdInfo
     }
 
-    func link(server: String, code: String, key: String, pin: String) async {
+    func link(profile: String, server: String, code: String, key: String, pin: String) async {
+        profileName = profile
         serverUrl = server
         guard let info: AccountInfo = await run({ (core: MobileCore) -> AccountInfo in
             try core.callDecoded("import_link", [
-                "profile": Self.profile,
+                "profile": profile,
                 "data_dir": core.dataDir,
                 "server": server,
                 "code": code,
@@ -107,6 +132,7 @@ final class MobileModel: ObservableObject {
             ])
         }) else { return }
         account = info
+        rememberSelection()
         phase = .createdInfo
     }
 
@@ -128,6 +154,9 @@ final class MobileModel: ObservableObject {
 
     private func enterMain(_ info: AccountInfo) {
         account = info
+        profileName = info.profile
+        serverUrl = info.server
+        rememberSelection()
         phase = info.pinRotationDue ? .rotate : .main
         Task { await refreshLists() }
     }

@@ -1,5 +1,6 @@
 package com.parachat.mobile
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -8,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -36,7 +38,6 @@ import java.util.Date
 import java.util.Locale
 
 private const val DEFAULT_SERVER = "https://parachatrelay.tail1982df.ts.net"
-private const val PROFILE = "main"
 private const val MIN_PIN = 8
 
 class MainActivity : ComponentActivity() {
@@ -87,12 +88,30 @@ fun ParaChatAppRoot() {
     var history by remember { mutableStateOf<List<HistoryInfo>>(emptyList()) }
     var tab by remember { mutableStateOf(MainTab.Chats) }
     var chatTarget by remember { mutableStateOf<ChatTarget?>(null) }
-    var phase by remember {
-        mutableStateOf(
-            if (File(context.filesDir, "profiles/$PROFILE.pc").exists()) Phase.Gate else Phase.Create
-        )
+    // Profile + relay selection, like the desktop login screen: several
+    // profiles can live in the app directory; the last-used pair is kept.
+    val prefs = remember { context.getSharedPreferences("parachat_mobile", Context.MODE_PRIVATE) }
+    fun knownProfiles(): List<String> =
+        File(context.filesDir, "profiles").listFiles()
+            ?.filter { it.name.endsWith(".pc") }
+            ?.map { it.name.removeSuffix(".pc") }
+            ?.sorted()
+            ?: emptyList()
+    var profileName by remember {
+        mutableStateOf(prefs.getString("last_profile", null) ?: "main")
     }
-    var serverUrl by remember { mutableStateOf(DEFAULT_SERVER) }
+    var serverUrl by remember {
+        mutableStateOf(prefs.getString("last_server", null) ?: DEFAULT_SERVER)
+    }
+    fun rememberProfileSelection() {
+        prefs.edit()
+            .putString("last_profile", profileName)
+            .putString("last_server", serverUrl)
+            .apply()
+    }
+    var phase by remember {
+        mutableStateOf(if (knownProfiles().isEmpty()) Phase.Create else Phase.Gate)
+    }
 
     suspend fun <T> runBusy(block: suspend () -> T): T? {
         busy = true
@@ -126,6 +145,9 @@ fun ParaChatAppRoot() {
 
     fun enterMain(info: AccountInfo) {
         account = info
+        profileName = info.profile
+        serverUrl = info.server
+        rememberProfileSelection()
         phase = if (info.pinRotationDue) Phase.Rotate else Phase.Main
         scope.launch { refreshLists() }
     }
@@ -137,15 +159,22 @@ fun ParaChatAppRoot() {
             title = "Unlock ParaChat",
             busy = busy,
             error = error,
+            profileName = profileName,
+            onProfileName = { profileName = it },
+            serverUrl = serverUrl,
+            onServerUrl = { serverUrl = it },
+            knownProfiles = knownProfiles(),
+            onCreateMode = { phase = Phase.Create },
+            onLinkMode = { phase = Phase.Link },
             onUnlock = { pin ->
                 scope.launch {
                     val info = runBusy {
                         core.callObject(
                             "open",
                             JSONObject()
-                                .put("profile", PROFILE)
+                                .put("profile", profileName.trim())
                                 .put("data_dir", core.dataDir)
-                                .put("server", serverUrl)
+                                .put("server", serverUrl.trim())
                                 .put("pin", pin)
                         ).toAccountInfo()
                     }
@@ -158,17 +187,20 @@ fun ParaChatAppRoot() {
             linking = phase == Phase.Link,
             busy = busy,
             error = error,
+            profileName = profileName,
+            onProfileName = { profileName = it },
             initialServer = serverUrl,
             onSwitchMode = { linking -> phase = if (linking) Phase.Link else Phase.Create },
-            onSubmit = { server, code, key, pin ->
+            onSubmit = { profile, server, code, key, pin ->
                 scope.launch {
+                    profileName = profile
                     serverUrl = server
                     val info = runBusy {
                         if (phase == Phase.Link) {
                             core.callObject(
                                 "import_link",
                                 JSONObject()
-                                    .put("profile", PROFILE)
+                                    .put("profile", profile)
                                     .put("data_dir", core.dataDir)
                                     .put("server", server)
                                     .put("code", code)
@@ -179,7 +211,7 @@ fun ParaChatAppRoot() {
                             core.callObject(
                                 "init",
                                 JSONObject()
-                                    .put("profile", PROFILE)
+                                    .put("profile", profile)
                                     .put("data_dir", core.dataDir)
                                     .put("server", server)
                                     .put("pin", pin)
@@ -188,6 +220,7 @@ fun ParaChatAppRoot() {
                     }
                     if (info != null) {
                         account = info
+                        rememberProfileSelection()
                         phase = Phase.CreatedInfo
                     }
                 }
@@ -378,6 +411,13 @@ private fun PinGateScreen(
     subtitle: String? = null,
     busy: Boolean,
     error: String?,
+    profileName: String? = null,
+    onProfileName: ((String) -> Unit)? = null,
+    serverUrl: String? = null,
+    onServerUrl: ((String) -> Unit)? = null,
+    knownProfiles: List<String> = emptyList(),
+    onCreateMode: (() -> Unit)? = null,
+    onLinkMode: (() -> Unit)? = null,
     onUnlock: (String) -> Unit,
 ) {
     var pin by remember { mutableStateOf("") }
@@ -394,6 +434,42 @@ private fun PinGateScreen(
             Text(subtitle, style = MaterialTheme.typography.bodyMedium)
         }
         Spacer(Modifier.height(16.dp))
+        if (profileName != null && onProfileName != null) {
+            OutlinedTextField(
+                value = profileName,
+                onValueChange = onProfileName,
+                label = { Text("Profile") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (knownProfiles.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    knownProfiles.forEach { known ->
+                        TextButton(onClick = { onProfileName(known) }) {
+                            Text(if (known == profileName) "● $known" else known)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        if (serverUrl != null && onServerUrl != null) {
+            OutlinedTextField(
+                value = serverUrl,
+                onValueChange = onServerUrl,
+                label = { Text("Relay URL") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row {
+                TextButton(onClick = { onServerUrl(DEFAULT_SERVER) }) { Text("Public relay") }
+                TextButton(onClick = { onServerUrl("http://127.0.0.1:8080") }) { Text("Local relay") }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
         OutlinedTextField(
             value = pin,
             onValueChange = { pin = it },
@@ -409,12 +485,25 @@ private fun PinGateScreen(
         }
         Spacer(Modifier.height(16.dp))
         Button(
-            enabled = !busy && pin.length >= MIN_PIN,
+            enabled = !busy && pin.length >= MIN_PIN &&
+                (profileName == null || profileName.isNotBlank()) &&
+                (serverUrl == null || serverUrl.isNotBlank()),
             onClick = { onUnlock(pin) }
         ) { Text(if (busy) "Working…" else "Unlock") }
         if (pin.isNotEmpty() && pin.length < MIN_PIN) {
             Spacer(Modifier.height(8.dp))
             Text("PIN must be at least $MIN_PIN characters.", style = MaterialTheme.typography.bodySmall)
+        }
+        if (onCreateMode != null || onLinkMode != null) {
+            Spacer(Modifier.height(12.dp))
+            Row {
+                if (onCreateMode != null) {
+                    TextButton(onClick = onCreateMode) { Text("Create new identity") }
+                }
+                if (onLinkMode != null) {
+                    TextButton(onClick = onLinkMode) { Text("Link a device") }
+                }
+            }
         }
     }
 }
@@ -424,9 +513,11 @@ private fun CreateOrLinkScreen(
     linking: Boolean,
     busy: Boolean,
     error: String?,
+    profileName: String,
+    onProfileName: (String) -> Unit,
     initialServer: String,
     onSwitchMode: (Boolean) -> Unit,
-    onSubmit: (server: String, code: String, key: String, pin: String) -> Unit,
+    onSubmit: (profile: String, server: String, code: String, key: String, pin: String) -> Unit,
 ) {
     var server by remember { mutableStateOf(initialServer) }
     var code by remember { mutableStateOf("") }
@@ -450,6 +541,12 @@ private fun CreateOrLinkScreen(
                 Text(if (linking) "● Link a device" else "Link a device")
             }
         }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = profileName, onValueChange = onProfileName,
+            label = { Text("Profile name") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
         Spacer(Modifier.height(8.dp))
         if (linking) {
             Text(
@@ -477,6 +574,10 @@ private fun CreateOrLinkScreen(
             label = { Text("Relay URL") },
             singleLine = true, modifier = Modifier.fillMaxWidth()
         )
+        Row {
+            TextButton(onClick = { server = DEFAULT_SERVER }) { Text("Public relay") }
+            TextButton(onClick = { server = "http://127.0.0.1:8080" }) { Text("Local relay") }
+        }
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = pin, onValueChange = { pin = it },
@@ -501,8 +602,11 @@ private fun CreateOrLinkScreen(
         }
         Spacer(Modifier.height(16.dp))
         val ready = !busy && pin.length >= MIN_PIN && pin == confirm && server.isNotBlank() &&
+            profileName.isNotBlank() &&
             (!linking || (code.isNotBlank() && key.isNotBlank()))
-        Button(enabled = ready, onClick = { onSubmit(server.trim(), code.trim(), key.trim(), pin) }) {
+        Button(enabled = ready, onClick = {
+            onSubmit(profileName.trim(), server.trim(), code.trim(), key.trim(), pin)
+        }) {
             Text(if (busy) "Working…" else if (linking) "Link this device" else "Create identity")
         }
         if (pin != confirm && confirm.isNotEmpty()) {
@@ -1032,7 +1136,7 @@ private fun IdentityScreen(
             }
         }
         Spacer(Modifier.height(20.dp))
-        OutlinedButton(enabled = !busy, onClick = onLock) { Text("Lock profile") }
+        OutlinedButton(enabled = !busy, onClick = onLock) { Text("Lock & switch profile") }
     }
 }
 

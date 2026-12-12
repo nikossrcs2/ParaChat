@@ -8,7 +8,7 @@ struct ContentView: View {
         Group {
             switch model.phase {
             case .gate:
-                PinGateView(title: "Unlock ParaChat", button: "Unlock") { pin in
+                PinGateView(title: "Unlock ParaChat", button: "Unlock", showsProfileServer: true) { pin in
                     Task { await model.open(pin: pin) }
                 }
             case .create:
@@ -112,6 +112,8 @@ struct PinGateView: View {
     let title: String
     var subtitle: String? = nil
     let button: String
+    /// Desktop-style profile + relay selection (unlock screen only).
+    var showsProfileServer: Bool = false
     let onSubmit: (String) -> Void
 
     @State private var pin = ""
@@ -124,6 +126,35 @@ struct PinGateView: View {
                 if let subtitle {
                     Text(subtitle).multilineTextAlignment(.center)
                 }
+                if showsProfileServer {
+                    TextField("Profile", text: $model.profileName)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    let known = model.knownProfiles()
+                    if !known.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack {
+                                ForEach(known, id: \.self) { name in
+                                    Button(name == model.profileName ? "● \(name)" : name) {
+                                        model.profileName = name
+                                    }
+                                    .font(.footnote)
+                                }
+                            }
+                        }
+                    }
+                    TextField("Relay URL", text: $model.serverUrl)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    HStack {
+                        Button("Public relay") { model.serverUrl = MobileModel.defaultServer }
+                        Button("Local relay") { model.serverUrl = "http://127.0.0.1:8080" }
+                        Spacer()
+                    }
+                    .font(.footnote)
+                }
                 SecureField("PIN", text: $pin)
                     .textFieldStyle(.roundedBorder)
                 ErrorBanner(text: model.error)
@@ -135,10 +166,19 @@ struct PinGateView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.busy || pin.count < MobileModel.minPinLength)
+                .disabled(model.busy || pin.count < MobileModel.minPinLength
+                    || (showsProfileServer && (model.profileName.trimmingCharacters(in: .whitespaces).isEmpty
+                        || model.serverUrl.trimmingCharacters(in: .whitespaces).isEmpty)))
                 if !pin.isEmpty && pin.count < MobileModel.minPinLength {
                     Text("PIN must be at least \(MobileModel.minPinLength) characters.")
                         .font(.footnote)
+                }
+                if showsProfileServer {
+                    HStack {
+                        Button("Create new identity") { model.phase = .create }
+                        Button("Link a device") { model.phase = .link }
+                    }
+                    .font(.footnote)
                 }
             }
             .padding(24)
@@ -173,6 +213,11 @@ struct CreateLinkView: View {
                 }
                 .pickerStyle(.segmented)
 
+                TextField("Profile name", text: $model.profileName)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+
                 if linking {
                     Text("Join an existing account with a one-time PCL1 link code + key generated on another device (desktop GUI Identity → Device link, or `parachat device export`).")
                         .font(.body)
@@ -188,6 +233,12 @@ struct CreateLinkView: View {
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                HStack {
+                    Button("Public relay") { server = MobileModel.defaultServer }
+                    Button("Local relay") { server = "http://127.0.0.1:8080" }
+                    Spacer()
+                }
+                .font(.footnote)
                 SecureField(linking ? "New PIN for this device" : "Passphrase / PIN", text: $pin)
                     .textFieldStyle(.roundedBorder)
                 SecureField("Repeat PIN", text: $confirm)
@@ -197,16 +248,21 @@ struct CreateLinkView: View {
                     Text("PINs do not match.").font(.footnote)
                 }
                 let ready = !model.busy && pin.count >= MobileModel.minPinLength && pin == confirm
-                    && !server.isEmpty && (!linking || (!code.isEmpty && !key.isEmpty))
+                    && !server.isEmpty && !model.profileName.trimmingCharacters(in: .whitespaces).isEmpty
+                    && (!linking || (!code.isEmpty && !key.isEmpty))
                 Button {
                     Task {
+                        let profile = model.profileName.trimmingCharacters(in: .whitespaces)
                         if linking {
-                            await model.link(server: server.trimmingCharacters(in: .whitespaces),
+                            await model.link(profile: profile,
+                                             server: server.trimmingCharacters(in: .whitespaces),
                                              code: code.trimmingCharacters(in: .whitespaces),
                                              key: key.trimmingCharacters(in: .whitespaces),
                                              pin: pin)
                         } else {
-                            await model.create(server: server.trimmingCharacters(in: .whitespaces), pin: pin)
+                            await model.create(profile: profile,
+                                               server: server.trimmingCharacters(in: .whitespaces),
+                                               pin: pin)
                         }
                     }
                 } label: {
@@ -661,7 +717,7 @@ struct IdentityView: View {
                         }
                     }
                     Divider()
-                    Button("Lock profile", role: .destructive) {
+                    Button("Lock & switch profile", role: .destructive) {
                         Task { await model.lock() }
                     }
                     .disabled(model.busy)

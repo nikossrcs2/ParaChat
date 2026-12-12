@@ -19,8 +19,9 @@ the mobile apps call it through JNI (Android) / a C ABI (iOS):
 
 Not yet on mobile: file attachments (history shows file metadata from other
 devices, but there is no attach/download UI), background notifications
-(messages are fetched while a chat is open and on demand — no push), and
-multiple profiles (one `main` profile per install). iOS PIN hashing is the
+(messages are fetched while a chat is open and on demand — no push).
+Multiple profiles per install are supported like desktop (profile name +
+relay chosen at unlock/create/link, with a picker for existing profiles). iOS PIN hashing is the
 Rust Argon2id state encryption, same as desktop.
 
 Build status:
