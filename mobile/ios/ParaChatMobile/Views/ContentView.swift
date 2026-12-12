@@ -53,7 +53,7 @@ func chunkText(_ text: String, width: Int) -> String {
 struct AppMark: View {
     var size: CGFloat = 72
     var body: some View {
-        Image("AppIcon")
+        Image("LaunchLogo")
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
