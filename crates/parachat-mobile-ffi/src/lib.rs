@@ -324,7 +324,7 @@ fn handle(core: &mut Core, method: &str, req: &Value) -> Result<Value> {
                 .values()
                 .map(|group| group_info(client, group))
                 .collect();
-            groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            groups.sort_by_key(|group| group.name.to_lowercase());
             Ok(json!(groups))
         }
         "group_send" => {
@@ -408,8 +408,13 @@ pub extern "C" fn pm_new() -> *mut Core {
     Box::into_raw(Box::new(Core::new()))
 }
 
+/// Free a core created by `pm_new`.
+///
+/// # Safety
+/// `core` must be null or a pointer returned by `pm_new` that has not
+/// been freed already, and no other thread may be calling `pm_call` on it.
 #[no_mangle]
-pub extern "C" fn pm_free(core: *mut Core) {
+pub unsafe extern "C" fn pm_free(core: *mut Core) {
     if !core.is_null() {
         drop(unsafe { Box::from_raw(core) });
     }
@@ -417,8 +422,13 @@ pub extern "C" fn pm_free(core: *mut Core) {
 
 /// Call `method` with a JSON request object. Returns a malloc'd JSON
 /// envelope string owned by the caller; release it with `pm_free_string`.
+///
+/// # Safety
+/// `core` must be a live handle from `pm_new` (or null, which yields an
+/// error envelope), exclusive for the duration of the call. `method` and
+/// `request_json` must be null or valid NUL-terminated C strings.
 #[no_mangle]
-pub extern "C" fn pm_call(
+pub unsafe extern "C" fn pm_call(
     core: *mut Core,
     method: *const std::ffi::c_char,
     request_json: *const std::ffi::c_char,
@@ -442,8 +452,13 @@ pub extern "C" fn pm_call(
     }
 }
 
+/// Free a string returned by `pm_call`.
+///
+/// # Safety
+/// `s` must be null or a pointer returned by `pm_call` that has not been
+/// freed already.
 #[no_mangle]
-pub extern "C" fn pm_free_string(s: *mut std::ffi::c_char) {
+pub unsafe extern "C" fn pm_free_string(s: *mut std::ffi::c_char) {
     if !s.is_null() {
         drop(unsafe { std::ffi::CString::from_raw(s) });
     }
