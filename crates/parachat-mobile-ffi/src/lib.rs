@@ -24,6 +24,10 @@ pub struct Core {
     client: Option<Client>,
     /// Relay Admin session token (kept core-side only, never returned to UI).
     admin_token: Option<String>,
+    /// Serializes C-ABI calls: pm_call requires exclusive access to the
+    /// Client behind the raw pointer. Callers that already serialize (JNI
+    /// via Kotlin's synchronized block) are unaffected.
+    call_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl Core {
@@ -31,6 +35,7 @@ impl Core {
         Self {
             client: None,
             admin_token: None,
+            call_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 }
@@ -547,6 +552,8 @@ pub unsafe extern "C" fn pm_call(
             .to_str()
             .unwrap_or("{}");
         let core = unsafe { &mut *core };
+        let call_lock = core.call_lock.clone();
+        let _guard = call_lock.lock().unwrap_or_else(|e| e.into_inner());
         dispatch(core, method, request_json)
     })();
     match std::ffi::CString::new(result) {
