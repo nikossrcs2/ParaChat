@@ -17,9 +17,11 @@ the mobile apps call it through JNI (Android) / a C ABI (iOS):
   display/publish, device list/revoke
 - The actual ParaChat icon (black tile, white angular mark) on both platforms
 
-Not yet on mobile: file attachments (history shows file metadata from other
-devices, but there is no attach/download UI), background notifications
+Not yet on mobile: background notifications
 (messages are fetched while a chat is open and on demand — no push).
+File attachments work in both directions (pick/send, save via share sheet /
+Downloads), and the Relay Admin panel is available on the `admin` profile,
+mirroring desktop.
 Multiple profiles per install are supported like desktop (profile name +
 relay chosen at unlock/create/link, with a picker for existing profiles). iOS PIN hashing is the
 Rust Argon2id state encryption, same as desktop.

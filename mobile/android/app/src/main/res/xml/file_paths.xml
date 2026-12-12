@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- App-specific external storage (getExternalFilesDir) where saved
+         attachments land; shared out via intents after download. -->
+    <external-files-path name="downloads" path="Download/" />
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+</paths>

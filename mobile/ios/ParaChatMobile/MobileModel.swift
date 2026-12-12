@@ -5,7 +5,7 @@ enum Phase {
 }
 
 enum MainTab: Hashable {
-    case chats, contacts, groups, identity
+    case chats, contacts, groups, identity, admin
 }
 
 enum ChatTarget: Hashable {
@@ -149,6 +149,7 @@ final class MobileModel: ObservableObject {
         contacts = []
         groups = []
         history = []
+        tab = .chats
         phase = .gate
     }
 
@@ -262,5 +263,138 @@ final class MobileModel: ObservableObject {
         }) {
             account = info
         }
+    }
+
+    var isAdminProfile: Bool {
+        account?.profile.caseInsensitiveCompare("admin") == .orderedSame
+    }
+
+    /// Copy a picked (security-scoped) file into the temp directory where
+    /// the Rust core can read it plainly, then send it in the chat.
+    func sendFile(target: ChatTarget, sourceURL: URL, caption: String) async {
+        let copiedPath: String? = await Task.detached(priority: .userInitiated) {
+            let accessing = sourceURL.startAccessingSecurityScopedResource()
+            defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(UUID().uuidString)-\(sourceURL.lastPathComponent)")
+            do {
+                try FileManager.default.copyItem(at: sourceURL, to: dest)
+                return dest.path
+            } catch {
+                return nil
+            }
+        }.value
+        guard let copiedPath else {
+            error = "Could not read the picked file."
+            return
+        }
+        switch target {
+        case .direct(let accountId):
+            _ = await run { core in
+                try core.callObject("send_file", [
+                    "uid": accountId,
+                    "path": copiedPath,
+                    "caption": caption,
+                ])
+            }
+        case .group(_, let name):
+            _ = await run { core in
+                try core.callObject("group_send_file", [
+                    "name": name,
+                    "path": copiedPath,
+                    "caption": caption,
+                ])
+            }
+        }
+        await refreshLists()
+    }
+
+    /// Download an attachment into Documents (unique name) and return its URL.
+    func saveAttachment(id: String, fileName: String) async -> URL? {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        var destination = docs.appendingPathComponent(fileName)
+        var counter = 1
+        while FileManager.default.fileExists(atPath: destination.path) {
+            let base = (fileName as NSString).deletingPathExtension
+            let ext = (fileName as NSString).pathExtension
+            let name = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+            destination = docs.appendingPathComponent(name)
+            counter += 1
+        }
+        let destPath = destination.path
+        let result: [String: Any]? = await run { core in
+            try core.callObject("save_attachment", [
+                "attachment": id,
+                "destination": destPath,
+            ])
+        }
+        guard let result, let path = result["path"] as? String else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    // MARK: - Relay Admin (profile named "admin" only, like desktop)
+
+    struct AdminStatusInfo: Decodable {
+        let initialized: Bool
+        let tiersEnabled: Bool
+        let loggedIn: Bool
+        enum CodingKeys: String, CodingKey {
+            case initialized
+            case tiersEnabled = "tiers_enabled"
+            case loggedIn = "logged_in"
+        }
+    }
+
+    struct AdminAccountInfo: Decodable, Identifiable {
+        var id: String { uid }
+        let uid: String
+        let tier: String
+        let createdAt: UInt64
+        enum CodingKeys: String, CodingKey {
+            case uid, tier
+            case createdAt = "created_at"
+        }
+    }
+
+    func adminStatus(relay: String) async -> AdminStatusInfo? {
+        await run { (core: MobileCore) -> AdminStatusInfo in
+            try core.callDecoded("admin_status", ["relay": relay])
+        }
+    }
+
+    func adminSetup(relay: String, password: String) async -> Bool {
+        let ok: [String: Any]? = await run { core in
+            try core.callObject("admin_setup", ["relay": relay, "password": password])
+        }
+        return ok != nil
+    }
+
+    func adminLogin(relay: String, password: String) async -> Bool {
+        let ok: [String: Any]? = await run { core in
+            try core.callObject("admin_login", ["relay": relay, "password": password])
+        }
+        return ok != nil
+    }
+
+    func adminAccounts(relay: String) async -> [AdminAccountInfo] {
+        let data: [String: Any]? = await run { core in
+            try core.callObject("admin_accounts", ["relay": relay])
+        }
+        guard let data, let raw = data["accounts"] as? [[String: Any]] else { return [] }
+        let encoded = try? JSONSerialization.data(withJSONObject: raw)
+        guard let encoded else { return [] }
+        return (try? JSONDecoder().decode([AdminAccountInfo].self, from: encoded)) ?? []
+    }
+
+    func adminSetTier(relay: String, uid: String, tier: String) async -> Bool {
+        let result: [String: Any]? = await run { core in
+            try core.callObject("admin_set_tier", ["relay": relay, "uid": uid, "tier": tier])
+        }
+        return (result?["updated"] as? Bool) ?? false
+    }
+
+    func adminLogout() async {
+        _ = await run { core in try core.callObject("admin_logout") }
     }
 }

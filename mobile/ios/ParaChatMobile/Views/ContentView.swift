@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import CoreImage
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var model: MobileModel
@@ -229,6 +230,19 @@ final class ScannerUIView: UIView, AVCaptureMetadataOutputObjectsDelegate {
         lastAt = now
         onResult?(raw)
     }
+}
+
+struct IdentifiableURL: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 struct SecretBox: View {
@@ -568,6 +582,11 @@ struct MainView: View {
             IdentityView()
                 .tabItem { Label("Identity", systemImage: "identification") }
                 .tag(MainTab.identity)
+            if model.isAdminProfile {
+                AdminView()
+                    .tabItem { Label("Admin", systemImage: "gearshape") }
+                    .tag(MainTab.admin)
+            }
         }
     }
 }
@@ -630,6 +649,8 @@ struct ChatView: View {
     @EnvironmentObject var model: MobileModel
     let target: ChatTarget
     @State private var composer = ""
+    @State private var importing = false
+    @State private var downloaded: IdentifiableURL?
 
     private var title: String {
         switch target {
@@ -673,6 +694,19 @@ struct ChatView: View {
                                     if let fileName = entry.fileName {
                                         Text("[file] \(fileName) (\(entry.fileSize ?? 0) bytes)")
                                             .font(.footnote)
+                                        if let attachmentId = entry.fileAttachment {
+                                            Button("Save file") {
+                                                Task {
+                                                    if let url = await model.saveAttachment(
+                                                        id: attachmentId, fileName: fileName
+                                                    ) {
+                                                        downloaded = IdentifiableURL(url: url)
+                                                    }
+                                                }
+                                            }
+                                            .font(.footnote)
+                                            .disabled(model.busy)
+                                        }
                                     }
                                     Text(fmtTime(entry.sentAt)).font(.caption2).foregroundColor(.secondary)
                                 }
@@ -693,6 +727,8 @@ struct ChatView: View {
                 }
             }
             HStack {
+                Button("Attach") { importing = true }
+                    .disabled(model.busy)
                 TextField("Message", text: $composer)
                     .textFieldStyle(.roundedBorder)
                 Button("Send") {
@@ -712,6 +748,16 @@ struct ChatView: View {
             .padding()
         }
         .navigationTitle(title)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
+            if case .success(let url) = result {
+                let caption = composer
+                composer = ""
+                Task { await model.sendFile(target: target, sourceURL: url, caption: caption) }
+            }
+        }
+        .sheet(item: $downloaded) { item in
+            ShareSheet(url: item.url)
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("Refresh") { Task { await model.recvAndRefresh() } }
@@ -861,6 +907,144 @@ struct GroupsView: View {
             .navigationTitle("Groups")
             .navigationDestination(for: ChatTarget.self) { target in
                 ChatView(target: target)
+            }
+        }
+    }
+}
+
+struct AdminView: View {
+    @EnvironmentObject var model: MobileModel
+    @State private var relay = ""
+    @State private var password = ""
+    @State private var initialized: Bool?
+    @State private var tiersEnabled = false
+    @State private var loggedIn = false
+    @State private var accounts: [MobileModel.AdminAccountInfo] = []
+    @State private var localError: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Set account storage tiers on the relay. Only the profile named “admin” sees this screen; tier changes are authenticated by the relay.")
+                        .font(.footnote)
+                    TextField("Relay URL", text: $relay)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    SecureField("Admin password", text: $password)
+                        .textFieldStyle(.roundedBorder)
+                    if let localError {
+                        Text(localError).font(.footnote).foregroundColor(.red)
+                    }
+                    ErrorBanner(text: model.error)
+                    HStack {
+                        Button("Status") {
+                            Task {
+                                if let status = await model.adminStatus(relay: relay.trimmingCharacters(in: .whitespaces)) {
+                                    initialized = status.initialized
+                                    tiersEnabled = status.tiersEnabled
+                                    loggedIn = status.loggedIn
+                                }
+                            }
+                        }
+                        Button("Set password") {
+                            guard password.count >= 8 else {
+                                localError = "Admin password must be at least 8 characters."
+                                return
+                            }
+                            localError = nil
+                            Task {
+                                if await model.adminSetup(relay: relay.trimmingCharacters(in: .whitespaces), password: password) {
+                                    password = ""
+                                    initialized = true
+                                    loggedIn = true
+                                    accounts = await model.adminAccounts(relay: relay.trimmingCharacters(in: .whitespaces))
+                                }
+                            }
+                        }
+                        .disabled(model.busy || password.count < 8)
+                        Button("Log in") {
+                            localError = nil
+                            Task {
+                                if await model.adminLogin(relay: relay.trimmingCharacters(in: .whitespaces), password: password) {
+                                    password = ""
+                                    loggedIn = true
+                                    accounts = await model.adminAccounts(relay: relay.trimmingCharacters(in: .whitespaces))
+                                }
+                            }
+                        }
+                        .disabled(model.busy || password.isEmpty)
+                    }
+                    if let initialized {
+                        Text(initialized ? "Admin password is set on this relay." : "No Admin password yet — set one above.")
+                            .font(.footnote)
+                        Text(tiersEnabled
+                             ? "Storage tiers enabled; logged in: \(loggedIn)"
+                             : "Self-hosted relay: uniform limits, no tiers (tier buttons hidden).")
+                            .font(.footnote)
+                    }
+                    if loggedIn {
+                        HStack {
+                            Button("Refresh accounts") {
+                                Task { accounts = await model.adminAccounts(relay: relay.trimmingCharacters(in: .whitespaces)) }
+                            }
+                            .disabled(model.busy)
+                            Button("Log out") {
+                                Task {
+                                    await model.adminLogout()
+                                    loggedIn = false
+                                    accounts = []
+                                }
+                            }
+                            .disabled(model.busy)
+                        }
+                    }
+                    if accounts.isEmpty {
+                        Text("No accounts loaded. Log in, then refresh.")
+                            .font(.footnote)
+                    } else {
+                        ForEach(accounts) { row in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.uid).font(.footnote).textSelection(.enabled)
+                                Text("tier: \(row.tier) · created \(fmtTime(row.createdAt))")
+                                    .font(.footnote)
+                                if tiersEnabled {
+                                    HStack {
+                                        Button("Premium") {
+                                            Task {
+                                                _ = await model.adminSetTier(
+                                                    relay: relay.trimmingCharacters(in: .whitespaces),
+                                                    uid: row.uid, tier: "premium")
+                                                accounts = await model.adminAccounts(
+                                                    relay: relay.trimmingCharacters(in: .whitespaces))
+                                            }
+                                        }
+                                        .disabled(model.busy || row.tier == "premium")
+                                        Button("Standard") {
+                                            Task {
+                                                _ = await model.adminSetTier(
+                                                    relay: relay.trimmingCharacters(in: .whitespaces),
+                                                    uid: row.uid, tier: "standard")
+                                                accounts = await model.adminAccounts(
+                                                    relay: relay.trimmingCharacters(in: .whitespaces))
+                                            }
+                                        }
+                                        .disabled(model.busy || row.tier == "standard")
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("Relay Admin")
+            .onAppear {
+                if relay.isEmpty {
+                    relay = model.serverUrl
+                }
             }
         }
     }

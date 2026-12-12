@@ -11,9 +11,10 @@
 //! Swift detached task), never the UI thread.
 
 use anyhow::{bail, Context, Result};
+use parachat_client::api::Relay;
 use parachat_client::app::{self, InitOptions};
 use parachat_client::state::Client;
-use parachat_proto::{AccountId, DeviceId};
+use parachat_proto::{AccountId, DeviceId, MsgId, Tier};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -21,11 +22,16 @@ use std::sync::OnceLock;
 
 pub struct Core {
     client: Option<Client>,
+    /// Relay Admin session token (kept core-side only, never returned to UI).
+    admin_token: Option<String>,
 }
 
 impl Core {
     pub fn new() -> Self {
-        Self { client: None }
+        Self {
+            client: None,
+            admin_token: None,
+        }
     }
 }
 
@@ -260,6 +266,32 @@ fn handle(core: &mut Core, method: &str, req: &Value) -> Result<Value> {
             let sent = block_on(app::send_text(client, &uid, &text))?;
             Ok(json!({ "sent": sent }))
         }
+        "send_file" => {
+            let uid = parse_account(req_str(req, "uid")?)?;
+            let path = PathBuf::from(req_str(req, "path")?);
+            let caption = req_str(req, "caption").unwrap_or("").to_string();
+            let client = current(core)?;
+            let sent = block_on(app::send_file(client, &uid, &path, &caption))?;
+            Ok(json!({ "sent": sent }))
+        }
+        "group_send_file" => {
+            let name = req_str(req, "name")?.to_string();
+            let path = PathBuf::from(req_str(req, "path")?);
+            let caption = req_str(req, "caption").unwrap_or("").to_string();
+            let client = current(core)?;
+            let sent = block_on(app::group_send_file(client, &name, &path, &caption))?;
+            Ok(json!({ "sent": sent }))
+        }
+        "save_attachment" => {
+            let attachment_text = req_str(req, "attachment")?.trim().to_string();
+            let attachment: MsgId = attachment_text
+                .parse()
+                .with_context(|| format!("invalid attachment id '{attachment_text}'"))?;
+            let destination = PathBuf::from(req_str(req, "destination")?);
+            let client = current(core)?;
+            let saved = block_on(app::save_attachment(client, &attachment, &destination))?;
+            Ok(json!({ "path": saved.to_string_lossy() }))
+        }
         "recv" => {
             let client = current(core)?;
             let received = block_on(app::recv(client))?;
@@ -404,6 +436,67 @@ fn handle(core: &mut Core, method: &str, req: &Value) -> Result<Value> {
             let client = current(core)?;
             block_on(app::publish_recovery(client))?;
             Ok(json!(account_info(current(core)?)))
+        }
+        "admin_status" => {
+            let relay = Relay::new(req_str(req, "relay")?.to_string());
+            let status = block_on(relay.admin_status())?;
+            let tiers_enabled = block_on(relay.info())
+                .map(|info| info.tiers_enabled)
+                .unwrap_or(false);
+            Ok(json!({
+                "initialized": status.initialized,
+                "tiers_enabled": tiers_enabled,
+                "logged_in": core.admin_token.is_some(),
+            }))
+        }
+        "admin_setup" | "admin_login" => {
+            let relay = Relay::new(req_str(req, "relay")?.to_string());
+            let password = req_str(req, "password")?.to_string();
+            let session = if method == "admin_setup" {
+                block_on(relay.admin_setup(&password))?
+            } else {
+                block_on(relay.admin_login(&password))?
+            };
+            core.admin_token = Some(session.token);
+            Ok(json!({ "logged_in": true, "expires_at": session.expires_at }))
+        }
+        "admin_accounts" => {
+            let relay = Relay::new(req_str(req, "relay")?.to_string());
+            let token = core
+                .admin_token
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("not logged in as Admin"))?;
+            let response = block_on(relay.admin_accounts(&token))?;
+            let accounts: Vec<Value> = response
+                .accounts
+                .iter()
+                .map(|a| {
+                    json!({
+                        "uid": a.uid.to_hex(),
+                        "tier": a.tier.to_string(),
+                        "created_at": a.created_at,
+                    })
+                })
+                .collect();
+            Ok(json!({ "accounts": accounts }))
+        }
+        "admin_set_tier" => {
+            let relay = Relay::new(req_str(req, "relay")?.to_string());
+            let uid = parse_account(req_str(req, "uid")?)?;
+            let tier_text = req_str(req, "tier")?.trim().to_string();
+            let tier: Tier = tier_text
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid tier '{tier_text}'"))?;
+            let token = core
+                .admin_token
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("not logged in as Admin"))?;
+            let result = block_on(relay.admin_set_tier(&token, &uid, tier))?;
+            Ok(json!({ "updated": result.updated }))
+        }
+        "admin_logout" => {
+            core.admin_token = None;
+            Ok(json!({ "logged_in": false }))
         }
         other => bail!("unknown method '{other}'"),
     }
@@ -660,5 +753,129 @@ mod tests {
             json!({ "profile": "alice", "data_dir": data_dir, "server": relay.url, "pin": pin }),
         );
         assert_eq!(reopened["account"], alice_id);
+    }
+
+    #[test]
+    fn dispatch_file_and_admin_roundtrip() {
+        let relay = runtime()
+            .block_on(async { parachat_testkit::TestRelay::start().await })
+            .expect("relay");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_string_lossy().into_owned();
+        let pin = "test-passphrase-1";
+
+        let mut alice = Core::new();
+        let alice_info = call(
+            &mut alice,
+            "init",
+            json!({ "profile": "alice", "data_dir": data_dir, "server": relay.url, "pin": pin }),
+        );
+        let alice_id = alice_info["account"].as_str().expect("account").to_string();
+        let mut bob = Core::new();
+        let bob_info = call(
+            &mut bob,
+            "init",
+            json!({ "profile": "bob", "data_dir": data_dir, "server": relay.url, "pin": pin }),
+        );
+        let bob_id = bob_info["account"].as_str().expect("account").to_string();
+        let bob_contact = call(
+            &mut alice,
+            "add_contact",
+            json!({ "uid": bob_id, "alias": "Bob" }),
+        );
+        call(
+            &mut alice,
+            "verify_contact",
+            json!({ "uid": bob_id, "code": bob_contact["sas"] }),
+        );
+        let alice_contact = call(
+            &mut bob,
+            "add_contact",
+            json!({ "uid": alice_id, "alias": "Alice" }),
+        );
+        call(
+            &mut bob,
+            "verify_contact",
+            json!({ "uid": alice_id, "code": alice_contact["sas"] }),
+        );
+
+        // File out on Alice, in on Bob, saved back out byte-identical.
+        let src = dir.path().join("note.txt");
+        std::fs::write(&src, b"hello file").expect("write fixture");
+        let sent = call(
+            &mut alice,
+            "send_file",
+            json!({ "uid": bob_id, "path": src.to_string_lossy(), "caption": "cap" }),
+        );
+        assert_eq!(sent["sent"], 1);
+        let received = call(&mut bob, "recv", json!({}));
+        assert!(received["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| s.contains("[file] note.txt"))));
+        let history = call(&mut bob, "history", json!({}));
+        let attachment = history
+            .as_array()
+            .expect("history")
+            .iter()
+            .find_map(|e| e["file_attachment"].as_str())
+            .expect("file attachment id")
+            .to_string();
+        let downloads = dir.path().join("downloads");
+        let saved = call(
+            &mut bob,
+            "save_attachment",
+            json!({ "attachment": attachment, "destination": downloads.to_string_lossy() }),
+        );
+        let saved_path = saved["path"].as_str().expect("saved path");
+        assert_eq!(
+            std::fs::read(saved_path).expect("read saved file"),
+            b"hello file"
+        );
+
+        // Admin session: setup, list, upgrade Alice, logout revokes access.
+        let mut admin = Core::new();
+        let status = call(&mut admin, "admin_status", json!({ "relay": relay.url }));
+        assert_eq!(status["initialized"], false);
+        assert_eq!(status["tiers_enabled"], true);
+        let login = call(
+            &mut admin,
+            "admin_setup",
+            json!({ "relay": relay.url, "password": "admin-password-1" }),
+        );
+        assert_eq!(login["logged_in"], true);
+        let before = call(&mut admin, "admin_accounts", json!({ "relay": relay.url }));
+        let alice_row = before["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .find(|a| a["uid"] == alice_id)
+            .expect("alice listed");
+        assert_eq!(alice_row["tier"], "standard");
+        let updated = call(
+            &mut admin,
+            "admin_set_tier",
+            json!({ "relay": relay.url, "uid": alice_id, "tier": "premium" }),
+        );
+        assert_eq!(updated["updated"], true);
+        let after = call(&mut admin, "admin_accounts", json!({ "relay": relay.url }));
+        assert_eq!(
+            after["accounts"]
+                .as_array()
+                .expect("accounts")
+                .iter()
+                .find(|a| a["uid"] == alice_id)
+                .expect("alice listed")["tier"],
+            "premium"
+        );
+        call(&mut admin, "admin_logout", json!({}));
+        let denied = dispatch(
+            &mut admin,
+            "admin_accounts",
+            &json!({ "relay": relay.url }).to_string(),
+        );
+        let denied: Value = serde_json::from_str(&denied).expect("envelope");
+        assert_eq!(denied["ok"], false);
     }
 }

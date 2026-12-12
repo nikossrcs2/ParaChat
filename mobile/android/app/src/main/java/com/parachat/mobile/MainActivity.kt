@@ -3,7 +3,10 @@ package com.parachat.mobile
 import android.content.Context
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,6 +39,7 @@ import androidx.core.content.ContextCompat
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -81,7 +85,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Phase { Gate, Create, Link, CreatedInfo, Rotate, Main }
-private enum class MainTab { Chats, Contacts, Groups, Identity }
+private enum class MainTab { Chats, Contacts, Groups, Identity, Admin }
 
 private sealed interface ChatTarget {
     data class Direct(val account: String) : ChatTarget
@@ -339,7 +343,13 @@ fun ParaChatAppRoot() {
                     )
                 } else {
                     Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                        MainTab.values().forEach { t ->
+                        val isAdminProfile = me?.profile?.equals("admin", ignoreCase = true) == true
+                        val visibleTabs = if (isAdminProfile) {
+                            MainTab.values().toList()
+                        } else {
+                            MainTab.values().filter { it != MainTab.Admin }
+                        }
+                        visibleTabs.forEach { t ->
                             TextButton(
                                 onClick = { tab = t },
                                 colors = if (tab == t) ButtonDefaults.textButtonColors(
@@ -386,6 +396,13 @@ fun ParaChatAppRoot() {
                                     phase = Phase.Gate
                                 }
                             },
+                            run = { block -> launchBusy(block) }
+                        )
+                        MainTab.Admin -> AdminScreen(
+                            core = core,
+                            account = me,
+                            busy = busy,
+                            onChanged = { scope.launch { refreshLists() } },
                             run = { block -> launchBusy(block) }
                         )
                     }
@@ -968,6 +985,97 @@ private fun ChatScreen(
 ) {
     val scope = rememberCoroutineScope()
     var composer by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    var attachBusy by remember { mutableStateOf(false) }
+
+    fun copyPickedToCache(uri: android.net.Uri): String {
+        var name = "attachment"
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                name = cursor.getString(idx) ?: name
+            }
+        }
+        val safe = name.replace('/', '_').replace('\\', '_').ifBlank { "attachment" }
+        val dest = File(context.cacheDir, "attach-${System.currentTimeMillis()}-$safe")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            dest.outputStream().use { output -> input.copyTo(output) }
+        } ?: throw MobileException("could not read picked file")
+        return dest.absolutePath
+    }
+
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val caption = composer
+            scope.launch {
+                attachBusy = true
+                try {
+                    val path = withContext(Dispatchers.IO) { copyPickedToCache(uri) }
+                    withContext(Dispatchers.IO) {
+                        when (target) {
+                            is ChatTarget.Direct -> core.callObject(
+                                "send_file",
+                                JSONObject()
+                                    .put("uid", target.account)
+                                    .put("path", path)
+                                    .put("caption", caption)
+                            )
+                            is ChatTarget.GroupChat -> core.callObject(
+                                "group_send_file",
+                                JSONObject()
+                                    .put("name", target.name)
+                                    .put("path", path)
+                                    .put("caption", caption)
+                            )
+                        }
+                    }
+                    composer = ""
+                    onChanged()
+                } catch (e: MobileException) {
+                    onError(e.message)
+                } catch (e: Exception) {
+                    onError(e.message ?: "file send failed")
+                } finally {
+                    attachBusy = false
+                }
+            }
+        }
+    }
+
+    fun saveAndShare(entry: HistoryInfo) {
+        val attachmentId = entry.fileAttachment ?: return
+        scope.launch {
+            try {
+                val savedPath = withContext(Dispatchers.IO) {
+                    val dir = context.getExternalFilesDir(null)?.let { File(it, "Download") }
+                        ?: File(context.cacheDir, "Download")
+                    dir.mkdirs()
+                    val dest = uniqueDestFile(dir, entry.fileName ?: "attachment")
+                    core.callObject(
+                        "save_attachment",
+                        JSONObject()
+                            .put("attachment", attachmentId)
+                            .put("destination", dest.absolutePath)
+                    ).optString("path")
+                }
+                val file = File(savedPath)
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val mime = MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(file.extension.lowercase())
+                    ?: "application/octet-stream"
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Save file"))
+            } catch (e: MobileException) {
+                onError(e.message)
+            } catch (e: Exception) {
+                onError(e.message ?: "could not save file")
+            }
+        }
+    }
     val title = when (target) {
         is ChatTarget.Direct -> target.account.take(8) + "…"
         is ChatTarget.GroupChat -> "# ${target.name}"
@@ -1036,6 +1144,12 @@ private fun ChatScreen(
                                     "[file] ${entry.fileName} (${entry.fileSize ?: 0} bytes)",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                if (entry.fileAttachment != null) {
+                                    TextButton(
+                                        enabled = !busy && !attachBusy,
+                                        onClick = { saveAndShare(entry) }
+                                    ) { Text("Save file") }
+                                }
                             }
                             Text(
                                 fmtTime(entry.sentAt),
@@ -1064,6 +1178,11 @@ private fun ChatScreen(
             }
         }
         Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                enabled = !busy && !attachBusy,
+                onClick = { pickFile.launch("*/*") }
+            ) { Text(if (attachBusy) "…" else "Attach") }
+            Spacer(Modifier.width(8.dp))
             OutlinedTextField(
                 value = composer,
                 onValueChange = { composer = it },
@@ -1072,7 +1191,7 @@ private fun ChatScreen(
             )
             Spacer(Modifier.width(8.dp))
             Button(
-                enabled = !busy && composer.isNotBlank(),
+                enabled = !busy && !attachBusy && composer.isNotBlank(),
                 onClick = {
                     val text = composer
                     composer = ""
@@ -1523,6 +1642,204 @@ private fun IdentityScreen(
 }
 
 @Composable
+private fun AdminScreen(
+    core: MobileCore,
+    account: AccountInfo?,
+    busy: Boolean,
+    onChanged: () -> Unit,
+    run: (suspend () -> Unit) -> Unit,
+) {
+    var relay by remember { mutableStateOf(account?.server ?: DEFAULT_SERVER) }
+    var password by remember { mutableStateOf("") }
+    var initialized by remember { mutableStateOf<Boolean?>(null) }
+    var tiersEnabled by remember { mutableStateOf(false) }
+    var loggedIn by remember { mutableStateOf(false) }
+    var accounts by remember { mutableStateOf<List<AdminAccountRow>>(emptyList()) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    fun loadAccounts() {
+        // Caller is inside runBusy (IO); errors surface via root error state.
+        val data = core.callObject("admin_accounts", JSONObject().put("relay", relay.trim()))
+        val arr = data.optJSONArray("accounts") ?: JSONArray()
+        accounts = (0 until arr.length()).map { i ->
+            val row = arr.getJSONObject(i)
+            AdminAccountRow(
+                uid = row.optString("uid"),
+                tier = row.optString("tier"),
+                createdAt = row.optLong("created_at", 0)
+            )
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
+        Text("Relay Admin", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Set account storage tiers on the relay. Only the profile named “admin” sees this screen; " +
+                "the Admin password is verified by the relay, and tier changes are server-side.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = relay, onValueChange = { relay = it },
+            label = { Text("Relay URL") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = password, onValueChange = { password = it },
+            label = { Text("Admin password") }, singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (localError != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(localError ?: "", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = !busy,
+                onClick = {
+                    localError = null
+                    run {
+                        val status = withContext(Dispatchers.IO) {
+                            core.callObject("admin_status", JSONObject().put("relay", relay.trim()))
+                        }
+                        initialized = status.optBoolean("initialized", false)
+                        tiersEnabled = status.optBoolean("tiers_enabled", false)
+                        loggedIn = status.optBoolean("logged_in", false)
+                    }
+                }
+            ) { Text("Status") }
+            Button(
+                enabled = !busy && password.length >= 8,
+                onClick = {
+                    localError = null
+                    run {
+                        withContext(Dispatchers.IO) {
+                            core.callObject(
+                                "admin_setup",
+                                JSONObject().put("relay", relay.trim()).put("password", password)
+                            )
+                        }
+                        password = ""
+                        initialized = true
+                        loggedIn = true
+                        withContext(Dispatchers.IO) { loadAccounts() }
+                    }
+                }
+            ) { Text("Set password") }
+            Button(
+                enabled = !busy && password.isNotEmpty(),
+                onClick = {
+                    localError = null
+                    run {
+                        withContext(Dispatchers.IO) {
+                            core.callObject(
+                                "admin_login",
+                                JSONObject().put("relay", relay.trim()).put("password", password)
+                            )
+                        }
+                        password = ""
+                        loggedIn = true
+                        withContext(Dispatchers.IO) { loadAccounts() }
+                    }
+                }
+            ) { Text("Log in") }
+        }
+        if (initialized != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (initialized == true) "Admin password is set on this relay." else "No Admin password yet — set one above.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Text(
+                if (tiersEnabled) "Storage tiers enabled; logged in: $loggedIn"
+                else "Self-hosted relay: uniform limits, no tiers (tier buttons hidden).",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = !busy && loggedIn,
+                onClick = { run { withContext(Dispatchers.IO) { loadAccounts() } } }
+            ) { Text("Refresh accounts") }
+            OutlinedButton(
+                enabled = !busy && loggedIn,
+                onClick = {
+                    run {
+                        withContext(Dispatchers.IO) {
+                            core.callObject("admin_logout", JSONObject())
+                        }
+                        loggedIn = false
+                        accounts = emptyList()
+                    }
+                }
+            ) { Text("Log out") }
+        }
+        Spacer(Modifier.height(12.dp))
+        if (accounts.isEmpty()) {
+            Text("No accounts loaded. Log in, then refresh.", style = MaterialTheme.typography.bodySmall)
+        } else {
+            accounts.forEach { row ->
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(row.uid, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "tier: ${row.tier} · created ${fmtTime(row.createdAt)}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (tiersEnabled) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    enabled = !busy && row.tier != "premium",
+                                    onClick = {
+                                        run {
+                                            withContext(Dispatchers.IO) {
+                                                core.callObject(
+                                                    "admin_set_tier",
+                                                    JSONObject()
+                                                        .put("relay", relay.trim())
+                                                        .put("uid", row.uid)
+                                                        .put("tier", "premium")
+                                                )
+                                            }
+                                            withContext(Dispatchers.IO) { loadAccounts() }
+                                            onChanged()
+                                        }
+                                    }
+                                ) { Text("Premium") }
+                                OutlinedButton(
+                                    enabled = !busy && row.tier != "standard",
+                                    onClick = {
+                                        run {
+                                            withContext(Dispatchers.IO) {
+                                                core.callObject(
+                                                    "admin_set_tier",
+                                                    JSONObject()
+                                                        .put("relay", relay.trim())
+                                                        .put("uid", row.uid)
+                                                        .put("tier", "standard")
+                                                )
+                                            }
+                                            withContext(Dispatchers.IO) { loadAccounts() }
+                                            onChanged()
+                                        }
+                                    }
+                                ) { Text("Standard") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun InfoRow(label: String, value: String, onCopy: ((String) -> Unit)? = null) {
     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("$label: ", style = MaterialTheme.typography.labelLarge)
@@ -1535,6 +1852,21 @@ private fun InfoRow(label: String, value: String, onCopy: ((String) -> Unit)? = 
 
 private fun fmtTime(unixSecs: Long): String =
     SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date(unixSecs * 1000))
+
+private fun uniqueDestFile(dir: File, name: String): File {
+    var candidate = File(dir, name)
+    var counter = 1
+    while (candidate.exists()) {
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        candidate = File(dir, "$base ($counter)$ext")
+        counter++
+    }
+    return candidate
+}
+
+private data class AdminAccountRow(val uid: String, val tier: String, val createdAt: Long)
 
 private fun <T> JSONArray.mapObjects(transform: (JSONObject) -> T): List<T> =
     (0 until length()).map { transform(get(it) as JSONObject) }
