@@ -8,6 +8,11 @@ import ParaChatMobileFFI
 /// network operations (enforced by MobileModel's detached tasks).
 final class MobileCore {
     private var handle: UnsafeMutableRawPointer?
+    /// Serializes every pm_call. The Rust Core holds one Client behind
+    /// &mut references; concurrent calls (chat poll loop vs. user send)
+    /// would race on session pickles/state and corrupt them. Mirrors the
+    /// synchronized lock in Android's MobileCore.
+    private let lock = NSLock()
     let dataDir: String
 
     struct MobileError: Error, LocalizedError {
@@ -31,6 +36,8 @@ final class MobileCore {
         guard let handle else { throw MobileError(message: "core already freed") }
         let requestData = try JSONSerialization.data(withJSONObject: request)
         let requestJson = String(decoding: requestData, as: UTF8.self)
+        lock.lock()
+        defer { lock.unlock() }
         let responsePtr = pm_call(handle, method, requestJson)
         guard let responsePtr else { throw MobileError(message: "native call returned null") }
         defer { pm_free_string(responsePtr) }
