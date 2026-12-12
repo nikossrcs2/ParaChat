@@ -132,6 +132,14 @@ func parseLinkQrPart(_ raw: String) -> LinkQrPart? {
     return LinkQrPart(sid: sid, index: index - 1, total: total, data: data)
 }
 
+/// Human-readable list of the first few missing 1-based part numbers.
+func missingPartsText(_ parts: [Int: String], _ total: Int) -> String {
+    guard total > 0 else { return "" }
+    let missing = (1...total).filter { parts[$0 - 1] == nil }
+    let shown = missing.prefix(3).map(String.init).joined(separator: ", ")
+    return shown + (missing.count > 3 ? "…" : "")
+}
+
 func assembleLinkQr(parts: [Int: String], total: Int) -> String? {
     guard parts.count >= total else { return nil }
     var bytes = [UInt8]()
@@ -502,7 +510,7 @@ struct CreateLinkView: View {
                     }
                     Spacer()
                     if scanSid != nil {
-                        Text("Captured \(scanParts.count) of \(scanTotal) parts - keep scanning (missed ones come around again)")
+                        Text("Captured \(scanParts.count) of \(scanTotal) - missing part(s) \(missingPartsText(scanParts, scanTotal)). Keep scanning; they come around again.")
                             .font(.headline)
                             .padding(8)
                             .background(Color.black.opacity(0.55))
@@ -864,6 +872,7 @@ struct IdentityView: View {
     @State private var linkKey: String?
     @State private var qrParts: [String] = []
     @State private var qrPartIndex = 0
+    @State private var qrPaused = false
     @State private var devices: [DeviceInfo] = []
     @State private var confirmUnlink: String?
 
@@ -921,7 +930,7 @@ struct IdentityView: View {
                         if !qrParts.isEmpty {
                             let partUri = qrParts[min(qrPartIndex, qrParts.count - 1)]
                             if qrParts.count > 1 {
-                                Text("Part \(qrPartIndex + 1) of \(qrParts.count) — auto-advances. Scan each code; the other device keeps scanning until all parts are captured.")
+                                Text("Part \(qrPartIndex + 1) of \(qrParts.count) — auto-advances. Scan each code; the other device keeps scanning until all parts are captured. Tap the QR to pause/resume.")
                                     .font(.footnote)
                             } else {
                                 Text("Scan with ParaChat mobile (Link a device → Scan QR code):")
@@ -933,9 +942,16 @@ struct IdentityView: View {
                                     .resizable()
                                     .scaledToFit()
                                     .frame(width: 220, height: 220)
+                                    .onTapGesture { qrPaused.toggle() }
                                     .task(id: qrParts) {
                                         while qrParts.count > 1 && !Task.isCancelled {
-                                            try? await Task.sleep(nanoseconds: 2_500_000_000)
+                                            var waitedMs = 0
+                                            while waitedMs < 2500 {
+                                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                                if Task.isCancelled { break }
+                                                waitedMs += 250
+                                                if qrPaused { waitedMs = 0 }
+                                            }
                                             if Task.isCancelled { break }
                                             qrPartIndex = (qrPartIndex + 1) % qrParts.count
                                         }
@@ -945,12 +961,32 @@ struct IdentityView: View {
                                     .font(.footnote)
                                     .foregroundColor(.red)
                             }
+                            if qrParts.count > 1 {
+                                HStack {
+                                    Button("‹ Prev") {
+                                        if qrPartIndex > 0 { qrPartIndex -= 1 }
+                                        qrPaused = true
+                                    }
+                                    .disabled(qrPartIndex <= 0)
+                                    if qrPaused {
+                                        Button("Resume") { qrPaused = false }
+                                    }
+                                    Button("Next ›") {
+                                        if qrPartIndex < qrParts.count - 1 { qrPartIndex += 1 }
+                                        qrPaused = true
+                                    }
+                                    .disabled(qrPartIndex >= qrParts.count - 1)
+                                }
+                                Text("Scanner missing a part? Jump to it here — it holds still while paused.")
+                                    .font(.footnote)
+                            }
                         }
                         Button("Done - clear code and key from screen") {
                             self.linkCode = nil
                             self.linkKey = nil
                             self.qrParts = []
                             self.qrPartIndex = 0
+                            self.qrPaused = false
                         }
                     }
                     Text("Linked devices").font(.headline)

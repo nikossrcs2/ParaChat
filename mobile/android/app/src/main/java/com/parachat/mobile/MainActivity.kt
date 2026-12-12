@@ -16,6 +16,7 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -610,7 +611,10 @@ private fun CreateOrLinkScreen(
                 scanError = message
             },
             progressText = if (scanSid != null) {
-                "Captured ${scanParts.size} of $scanTotal parts - keep scanning (missed ones come around again)"
+                val missing = (1..(scanTotal + 1)).filter { scanParts[it - 1] == null }
+                "Captured ${scanParts.size} of $scanTotal - missing part(s) " +
+                    missing.take(3).joinToString(", ") +
+                    if (missing.size > 3) "…" else ""
             } else {
                 null
             }
@@ -1294,6 +1298,7 @@ private fun IdentityScreen(
     var linkKey by remember { mutableStateOf<String?>(null) }
     var qrParts by remember { mutableStateOf<List<String>>(emptyList()) }
     var qrPartIndex by remember { mutableIntStateOf(0) }
+    var qrPaused by remember { mutableStateOf(false) }
     var devices by remember { mutableStateOf<List<DeviceInfo>>(emptyList()) }
     var confirmUnlink by remember { mutableStateOf<String?>(null) }
     Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
@@ -1387,7 +1392,12 @@ private fun IdentityScreen(
             if (qrParts.isNotEmpty()) {
                 LaunchedEffect(qrParts) {
                     while (qrParts.size > 1) {
-                        delay(2500)
+                        var waitedMs = 0
+                        while (waitedMs < 2500) {
+                            delay(250)
+                            waitedMs += 250
+                            if (qrPaused) waitedMs = 0
+                        }
                         qrPartIndex = (qrPartIndex + 1) % qrParts.size
                     }
                 }
@@ -1395,7 +1405,7 @@ private fun IdentityScreen(
                 val qr = remember(partUri) { qrBitmap(partUri) }
                 if (qrParts.size > 1) {
                     Text(
-                        "Part ${qrPartIndex + 1} of ${qrParts.size} — auto-advances. Scan each code; the other device keeps scanning until all parts are captured.",
+                        "Part ${qrPartIndex + 1} of ${qrParts.size} - auto-advances. Scan each code; the other device keeps scanning until all parts are captured. Tap the QR to pause/resume.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 } else {
@@ -1406,7 +1416,9 @@ private fun IdentityScreen(
                     Image(
                         bitmap = qr.asImageBitmap(),
                         contentDescription = "Device link QR code",
-                        modifier = Modifier.size(220.dp)
+                        modifier = Modifier
+                            .size(220.dp)
+                            .clickable { qrPaused = !qrPaused }
                     )
                 } else {
                     Text(
@@ -1416,12 +1428,38 @@ private fun IdentityScreen(
                     )
                 }
                 Spacer(Modifier.height(8.dp))
+                if (qrParts.size > 1) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = qrPartIndex > 0,
+                            onClick = {
+                                qrPartIndex -= 1
+                                qrPaused = true
+                            }
+                        ) { Text("‹ Prev") }
+                        OutlinedButton(
+                            enabled = qrPartIndex < qrParts.lastIndex,
+                            onClick = {
+                                qrPartIndex += 1
+                                qrPaused = true
+                            }
+                        ) { Text("Next ›") }
+                        if (qrPaused) {
+                            TextButton(onClick = { qrPaused = false }) { Text("Resume") }
+                        }
+                    }
+                    Text(
+                        "Scanner missing a part? Jump to it here — it holds still while paused.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
             Button(onClick = {
                 linkCode = null
                 linkKey = null
                 qrParts = emptyList()
                 qrPartIndex = 0
+                qrPaused = false
             }) {
                 Text("Done — clear code and key from screen")
             }

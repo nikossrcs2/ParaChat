@@ -141,6 +141,7 @@ pub struct ParaChatApp {
     qr_parts: Vec<String>,
     qr_part: usize,
     qr_part_since: Instant,
+    qr_jump: String,
 
     group_name: String,
     group_members: String,
@@ -223,6 +224,7 @@ impl ParaChatApp {
             qr_parts: Vec::new(),
             qr_part: 0,
             qr_part_since: Instant::now(),
+            qr_jump: String::new(),
             group_name: String::new(),
             group_members: String::new(),
             group_member_uid: String::new(),
@@ -1754,7 +1756,8 @@ impl ParaChatApp {
                             self.qr_hint = format!(
                                 "This link is split into {} QR codes. Scan each one with \
                                  ParaChat mobile (Link a device → Scan QR code) — it keeps \
-                                 scanning until all parts are captured. Codes auto-advance.",
+                                 scanning until all parts are captured. Codes auto-advance; \
+                                 hover this window to hold the current part still.",
                                 parts.parts.len()
                             );
                             self.qr_part = 0;
@@ -2050,9 +2053,14 @@ impl ParaChatApp {
 
     fn qr_window(&mut self, ctx: &egui::Context) {
         // Multi-part link QRs auto-advance so a phone can scan each part in
-        // sequence without touching this screen.
+        // sequence without touching this screen. Hovering the window holds
+        // the current part still while the phone focuses.
         let multi = !self.qr_parts.is_empty() && self.qr_title == "Device link QR";
-        if multi && self.qr_part_since.elapsed() >= Duration::from_millis(2500) {
+        let pointer_over_area = ctx.is_pointer_over_area();
+        if multi
+            && !pointer_over_area
+            && self.qr_part_since.elapsed() >= Duration::from_millis(2500)
+        {
             self.qr_part = (self.qr_part + 1) % self.qr_parts.len();
             self.qr_uri = self.qr_parts.get(self.qr_part).cloned();
             self.qr_part_since = Instant::now();
@@ -2065,6 +2073,7 @@ impl ParaChatApp {
         let part_index = self.qr_part;
         let part_total = self.qr_parts.len();
         let mut nav: Option<i32> = None;
+        let mut jump_to: Option<usize> = None;
         let mut open = true;
         egui::Window::new(title)
             .open(&mut open)
@@ -2074,8 +2083,14 @@ impl ParaChatApp {
                 ui.label(hint);
                 match qr_blocks(&uri) {
                     Ok(blocks) => {
+                        // Fit the whole QR inside the viewport: at a fixed
+                        // font size dense (multi-part) codes overflow the
+                        // 430px scroll area and get cropped — unscannable.
+                        // Shrink the font so every module row is visible.
+                        let lines = blocks.lines().count().max(1) as f32;
+                        let font_size = (340.0 / lines).clamp(1.8, 5.0);
                         ScrollArea::both().max_height(430.0).show(ui, |ui| {
-                            ui.label(RichText::new(blocks).monospace().size(5.0));
+                            ui.label(RichText::new(blocks).monospace().size(font_size));
                         });
                     }
                     Err(err) => {
@@ -2097,13 +2112,40 @@ impl ParaChatApp {
                         if ui.button("Next ›").clicked() {
                             nav = Some(1);
                         }
+                        ui.add(
+                            TextEdit::singleline(&mut self.qr_jump)
+                                .desired_width(56.0)
+                                .hint_text("#"),
+                        );
+                        if ui.button("Go to part").clicked() {
+                            if let Ok(n) = self.qr_jump.trim().parse::<usize>() {
+                                if n >= 1 && n <= part_total {
+                                    jump_to = Some(n - 1);
+                                }
+                            }
+                        }
                     });
+                    ui.label(
+                        RichText::new(
+                            "Scanner says a part is missing? Type its number, press Go, \
+                             then hover this window to hold it still and rescan.",
+                        )
+                        .small()
+                        .color(dim(ui)),
+                    );
                 }
                 ui.label(RichText::new(&uri).small().monospace());
                 if ui.button("Copy URI").clicked() {
                     ui.ctx().copy_text(uri.clone());
                 }
             });
+        if let Some(idx) = jump_to {
+            if multi && idx < self.qr_parts.len() {
+                self.qr_part = idx;
+                self.qr_uri = self.qr_parts.get(idx).cloned();
+                self.qr_part_since = Instant::now();
+            }
+        }
         if let Some(dir) = nav {
             if multi && !self.qr_parts.is_empty() {
                 let len = self.qr_parts.len() as i32;
