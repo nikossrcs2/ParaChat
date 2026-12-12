@@ -6,7 +6,10 @@
 
 use crate::{CryptoError, Result};
 use parachat_proto::{Key32, Otk};
-use vodozemac::olm::{Account, AccountPickle, OlmMessage, Session, SessionConfig, SessionPickle};
+use vodozemac::olm::{Account, AccountPickle, OlmMessage, SessionConfig, SessionPickle};
+
+/// Re-exported so callers can name session values returned by this module.
+pub use vodozemac::olm::Session;
 
 pub fn new_account() -> Account {
     Account::new()

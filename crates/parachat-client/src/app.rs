@@ -1238,18 +1238,33 @@ async fn send_payload_to_device(
     let session_key = format!("{recipient}:{}", device.device_id);
     let olm_account =
         olm::account_from_pickle_bytes(&client.state.olm_account).context("load olm account")?;
-    let mut session = match client.state.sessions.get(&session_key) {
-        Some(bytes) => olm::session_from_pickle_bytes(bytes).context("load olm session")?,
-        None => {
-            if device.one_time_keys.is_empty() {
-                bail!("contact bundle has no one-time keys; ask them to come online");
-            }
-            let index = {
-                use rand::Rng;
-                rand::thread_rng().gen_range(0..device.one_time_keys.len())
-            };
-            let otk = &device.one_time_keys[index];
-            olm::outbound_session(&olm_account, &device.curve25519, &otk.key)
+    let make_fresh = |device: &DeviceBundle| -> anyhow::Result<parachat_crypto::olm::Session> {
+        if device.one_time_keys.is_empty() {
+            bail!("contact bundle has no one-time keys; ask them to come online");
+        }
+        let index = {
+            use rand::Rng;
+            rand::thread_rng().gen_range(0..device.one_time_keys.len())
+        };
+        let otk = &device.one_time_keys[index];
+        Ok(olm::outbound_session(
+            &olm_account,
+            &device.curve25519,
+            &otk.key,
+        ))
+    };
+    // First send to this device since this client was opened: start a
+    // fresh pre-key session instead of reusing the stored one. This heals
+    // diverged sessions (the receiver's pre-key fallback replaces its
+    // side on receipt) at the cost of one one-time key per device per
+    // launch. Later sends in the same launch reuse the stored session.
+    let rotate = client.outbound_rotated.insert(session_key.clone());
+    let mut session = if rotate {
+        make_fresh(device)?
+    } else {
+        match client.state.sessions.get(&session_key) {
+            Some(bytes) => olm::session_from_pickle_bytes(bytes).context("load olm session")?,
+            None => make_fresh(device)?,
         }
     };
 

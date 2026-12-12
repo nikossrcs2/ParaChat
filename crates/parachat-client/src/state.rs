@@ -137,6 +137,14 @@ pub struct Client {
     /// bundle. Used to authenticate self-sync copies from our other devices.
     /// Transient: never persisted, refreshed on receive/publish.
     pub own_devices: Vec<DeviceBundle>,
+    /// Recipient session keys (`"<account>:<device>"`) for which this
+    /// client instance has already rotated to a fresh pre-key outbound
+    /// session since it was opened. Transient: never persisted. The first
+    /// send to each device after every open starts a new Olm session
+    /// instead of reusing the stored one, which heals diverged sessions
+    /// (e.g. after a race clobbered a saved pickle): the receiver's
+    /// pre-key fallback replaces its diverged session on receipt.
+    pub outbound_rotated: std::collections::HashSet<String>,
 }
 
 pub fn state_path(data_dir: &Path, profile: &str) -> anyhow::Result<PathBuf> {
@@ -289,6 +297,7 @@ impl Client {
             epoch_skipped,
             pin_rotation_due,
             own_devices: Vec::new(),
+            outbound_rotated: std::collections::HashSet::new(),
         })
     }
 
@@ -321,6 +330,7 @@ impl Client {
             epoch_skipped: 0,
             pin_rotation_due: false,
             own_devices: Vec::new(),
+            outbound_rotated: std::collections::HashSet::new(),
         };
         client.save()?;
         crate::lock::initialize(data_dir, &profile, now_unix())?;

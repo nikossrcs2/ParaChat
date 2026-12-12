@@ -259,6 +259,97 @@ async fn import_via_link_uri() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_send_after_reopen_heals_diverged_session() {
+    let relay = TestRelay::start().await.expect("relay");
+    let dir = client_dir().expect("client dir");
+    let mut alice = node(&relay, dir.path(), "alice").await.expect("alice");
+    let mut bob = node(&relay, dir.path(), "bob").await.expect("bob");
+    let mut carol = node(&relay, dir.path(), "carol").await.expect("carol");
+    let alice_id = account(&alice);
+    let bob_id = account(&bob);
+    let carol_id = account(&carol);
+    verify_pair(&mut alice, &mut bob).await.expect("alice/bob");
+    verify_pair(&mut alice, &mut carol)
+        .await
+        .expect("alice/carol");
+    verify_pair(&mut bob, &mut carol).await.expect("bob/carol");
+
+    // Establish sessions alice<->bob and alice<->carol.
+    app::send_text(&mut alice, &bob_id, "first to bob")
+        .await
+        .expect("send bob 1");
+    app::send_text(&mut alice, &carol_id, "first to carol")
+        .await
+        .expect("send carol 1");
+    let _ = app::recv(&mut bob).await.expect("bob recv");
+    let _ = app::recv(&mut carol).await.expect("carol recv");
+
+    // Diverge alice's stored session for bob by swapping in her carol
+    // session pickle (simulates a clobbered/corrupted save). Persist it.
+    let bob_key = format!("{bob_id}:{}", bob.state.device_id);
+    let carol_key = format!("{carol_id}:{}", carol.state.device_id);
+    let carol_pickle = alice
+        .state
+        .sessions
+        .get(&carol_key)
+        .expect("alice-carol session exists")
+        .clone();
+    alice.state.sessions.insert(bob_key, carol_pickle);
+    alice.save().expect("save diverged state");
+    drop(alice);
+
+    // Reopen alice: her first send to bob must rotate to a fresh pre-key
+    // session (healing), which bob's fallback accepts.
+    let mut alice =
+        parachat_client::state::Client::open("alice", dir.path(), PASSPHRASE.as_bytes().to_vec())
+            .expect("reopen alice");
+    app::send_text(&mut alice, &bob_id, "healed message")
+        .await
+        .expect("send healed");
+    app::send_text(&mut alice, &bob_id, "second after heal")
+        .await
+        .expect("send second");
+    let received = app::recv(&mut bob).await.expect("bob recv healed");
+    assert_eq!(received.invalid, 0, "bob invalid: {:?}", received.messages);
+    assert!(
+        received
+            .messages
+            .iter()
+            .any(|l| l.contains("healed message")),
+        "bob missing healed message: {:?}",
+        received.messages
+    );
+    assert!(
+        received
+            .messages
+            .iter()
+            .any(|l| l.contains("second after heal")),
+        "bob missing second message: {:?}",
+        received.messages
+    );
+
+    // And the reverse direction still works after bob's fallback replaced
+    // his diverged-by-swap counterpart session.
+    app::send_text(&mut bob, &alice_id, "bob reply after heal")
+        .await
+        .expect("bob reply");
+    let received = app::recv(&mut alice).await.expect("alice recv reply");
+    assert_eq!(
+        received.invalid, 0,
+        "alice invalid: {:?}",
+        received.messages
+    );
+    assert!(
+        received
+            .messages
+            .iter()
+            .any(|l| l.contains("bob reply after heal")),
+        "alice missing reply: {:?}",
+        received.messages
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_is_account_wide_across_devices() {
     let mut config = example_config();
     config.limits.standard.max_upload_bytes = 4096;
