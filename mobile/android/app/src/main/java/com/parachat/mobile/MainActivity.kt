@@ -2,6 +2,7 @@ package com.parachat.mobile
 
 import android.content.Context
 import android.Manifest
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -719,6 +720,9 @@ private fun qrBitmap(text: String, size: Int = 640): Bitmap? = try {
     null
 }
 
+// getImage() is deliberate here: ML Kit needs the MediaImage, and the
+// @OptIn alone does not reach into the analyzer lambda for lint.
+@SuppressLint("UnsafeOptInUsageError")
 @OptIn(ExperimentalGetImage::class)
 @Composable
 private fun QrScannerScreen(
