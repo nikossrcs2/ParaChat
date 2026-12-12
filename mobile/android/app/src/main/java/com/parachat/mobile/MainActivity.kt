@@ -34,6 +34,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.graphics.asImageBitmap
@@ -562,22 +565,61 @@ private fun PinGateScreen(
 @Composable
 private fun CodeInputField(label: String, value: String, onValueChange: (String) -> Unit) {
     val clipboard = LocalClipboardManager.current
-    if (value.length <= 2000) {
-        OutlinedTextField(
-            value = value, onValueChange = onValueChange,
-            label = { Text(label) },
-            singleLine = true, modifier = Modifier.fillMaxWidth()
-        )
-    } else {
-        // Show the full value as chunked, scrollable text (short lines only,
-        // so layout never sees one giant line) instead of hiding it behind
-        // a head/tail summary — the paste must visibly have landed.
-        SecretBox(
-            label = "$label pasted (${value.length} characters)",
-            value = value,
-            onCopy = { clipboard.setText(AnnotatedString(value)) }
-        )
-        TextButton(onClick = { onValueChange("") }) { Text("Clear") }
+    var manual by remember { mutableStateOf(false) }
+    fun pasteFromClipboard() {
+        clipboard.getText()?.text?.let(onValueChange)
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (value.isNotEmpty() && value.length > 2000) {
+            // Huge pasted/scanned value: chunked scrollable preview only.
+            // It never goes through a text field, so neither the Compose
+            // Constraints crash on giant lines nor mid-paste truncation
+            // when the field unmounts can happen.
+            SecretBox(
+                label = "$label pasted (${value.length} characters)",
+                value = value,
+                onCopy = { clipboard.setText(AnnotatedString(value)) }
+            )
+            Row {
+                TextButton(onClick = { pasteFromClipboard() }) { Text("Paste again") }
+                TextButton(onClick = { onValueChange("") }) { Text("Clear") }
+            }
+        } else if (value.isEmpty() && !manual) {
+            OutlinedButton(onClick = { pasteFromClipboard() }) {
+                Text("Paste $label from clipboard")
+            }
+            TextButton(onClick = { manual = true }) { Text("Type manually") }
+        } else {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                label = { Text(label) },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // Hardware-keyboard paste (emulator/host Ctrl+V) is
+                    // intercepted and routed through the clipboard read, so
+                    // a huge commit never enters the text field's layout.
+                    .onPreviewKeyEvent { event ->
+                        val native = event.nativeKeyEvent
+                        if (event.type == KeyEventType.KeyDown &&
+                            (native.keyCode == android.view.KeyEvent.KEYCODE_PASTE ||
+                                (native.isCtrlPressed && native.keyCode == android.view.KeyEvent.KEYCODE_V))
+                        ) {
+                            pasteFromClipboard()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+            )
+            Row {
+                TextButton(onClick = { pasteFromClipboard() }) { Text("Paste") }
+                if (value.isNotEmpty()) {
+                    TextButton(onClick = { onValueChange("") }) { Text("Clear") }
+                }
+            }
+        }
     }
 }
 
