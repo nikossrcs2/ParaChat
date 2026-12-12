@@ -610,7 +610,7 @@ private fun CreateOrLinkScreen(
                 scanError = message
             },
             progressText = if (scanSid != null) {
-                "Captured ${scanParts.size} of $scanTotal parts — keep scanning"
+                "Captured ${scanParts.size} of $scanTotal parts - keep scanning (missed ones come around again)"
             } else {
                 null
             }
@@ -1387,7 +1387,7 @@ private fun IdentityScreen(
             if (qrParts.isNotEmpty()) {
                 LaunchedEffect(qrParts) {
                     while (qrParts.size > 1) {
-                        delay(1800)
+                        delay(2500)
                         qrPartIndex = (qrPartIndex + 1) % qrParts.size
                     }
                 }

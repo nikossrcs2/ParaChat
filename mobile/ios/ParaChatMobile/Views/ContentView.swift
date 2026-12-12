@@ -502,7 +502,7 @@ struct CreateLinkView: View {
                     }
                     Spacer()
                     if scanSid != nil {
-                        Text("Captured \(scanParts.count) of \(scanTotal) parts — keep scanning")
+                        Text("Captured \(scanParts.count) of \(scanTotal) parts - keep scanning (missed ones come around again)")
                             .font(.headline)
                             .padding(8)
                             .background(Color.black.opacity(0.55))
@@ -935,7 +935,7 @@ struct IdentityView: View {
                                     .frame(width: 220, height: 220)
                                     .task(id: qrParts) {
                                         while qrParts.count > 1 && !Task.isCancelled {
-                                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                            try? await Task.sleep(nanoseconds: 2_500_000_000)
                                             if Task.isCancelled { break }
                                             qrPartIndex = (qrPartIndex + 1) % qrParts.count
                                         }

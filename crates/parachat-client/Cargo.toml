@@ -21,6 +21,7 @@ parachat-store.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 ciborium.workspace = true
+flate2 = "1.0"
 clap.workspace = true
 hex.workspace = true
 image.workspace = true

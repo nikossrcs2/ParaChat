@@ -15,6 +15,7 @@ use parachat_proto::{
     RegisterRequest, SealedInner, Sig64, Tier, PROTOCOL_VERSION,
 };
 use rand::RngCore;
+use std::io::{Read, Write};
 use std::path::Path;
 use zeroize::Zeroize;
 
@@ -425,10 +426,19 @@ pub fn export_device_link(client: &Client) -> anyhow::Result<ExportedDeviceLink>
         recovery_key: client.state.recovery_key,
     };
     let plaintext = to_cbor(&payload)?;
+    // Compress before encrypting: histories/contacts compress several-fold,
+    // which is the difference between a handful of QR parts and a hundred.
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&plaintext)
+        .context("compress link payload")?;
+    let compressed = encoder
+        .finish()
+        .context("finish link payload compression")?;
     let key = random_32();
     let mut nonce = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let ciphertext = aead::encrypt(&key, &nonce, LINK_AAD, &plaintext)
+    let ciphertext = aead::encrypt(&key, &nonce, LINK_AAD, &compressed)
         .map_err(|e| anyhow::anyhow!("link encryption failed: {e}"))?;
     let mut blob = Vec::with_capacity(nonce.len() + ciphertext.len());
     blob.extend_from_slice(&nonce);
@@ -524,8 +534,20 @@ pub async fn import_device_link(
     key.copy_from_slice(&key_bytes);
     let mut nonce = [0u8; 24];
     nonce.copy_from_slice(&blob[..24]);
-    let plaintext = aead::decrypt(&key, &nonce, LINK_AAD, &blob[24..])
+    let decrypted = aead::decrypt(&key, &nonce, LINK_AAD, &blob[24..])
         .map_err(|_| anyhow::anyhow!("link key is wrong or the code is corrupt"))?;
+    // New exports are zlib-compressed (first byte 0x78); older codes are raw
+    // CBOR (map header byte), which never collides with that marker.
+    let plaintext: Vec<u8> = if decrypted.first() == Some(&0x78) {
+        let mut decoder = flate2::read::ZlibDecoder::new(&decrypted[..]);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .context("decompress link payload")?;
+        out
+    } else {
+        decrypted
+    };
     let payload: DeviceLinkPayload = from_cbor(&plaintext).context("decode device link payload")?;
     if payload.v != PROTOCOL_VERSION {
         bail!("unsupported device link version {}", payload.v);

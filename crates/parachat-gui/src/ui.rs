@@ -2052,7 +2052,7 @@ impl ParaChatApp {
         // Multi-part link QRs auto-advance so a phone can scan each part in
         // sequence without touching this screen.
         let multi = !self.qr_parts.is_empty() && self.qr_title == "Device link QR";
-        if multi && self.qr_part_since.elapsed() >= Duration::from_millis(1800) {
+        if multi && self.qr_part_since.elapsed() >= Duration::from_millis(2500) {
             self.qr_part = (self.qr_part + 1) % self.qr_parts.len();
             self.qr_uri = self.qr_parts.get(self.qr_part).cloned();
             self.qr_part_since = Instant::now();
