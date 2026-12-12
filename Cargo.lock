@@ -2843,7 +2843,6 @@ dependencies = [
  "anyhow",
  "clap",
  "eframe",
- "image",
  "parachat-client",
  "parachat-proto",
  "qrcode",

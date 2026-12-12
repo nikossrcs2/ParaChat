@@ -1,9 +1,18 @@
 package com.parachat.mobile
 
 import android.content.Context
+import android.Manifest
+import android.graphics.Bitmap
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -20,7 +29,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.MultiFormatWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
@@ -524,6 +548,38 @@ private fun CreateOrLinkScreen(
     var key by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
+    var scanning by remember { mutableStateOf(false) }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    val cameraPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            scanning = true
+        } else {
+            scanError = "Camera permission denied. Paste the link code instead."
+        }
+    }
+    if (scanning) {
+        QrScannerScreen(
+            onResult = { raw ->
+                scanning = false
+                val parsed = parseLinkQr(raw)
+                if (parsed != null) {
+                    code = parsed.first
+                    if (parsed.second.isNotEmpty()) key = parsed.second
+                    scanError = null
+                } else {
+                    scanError = "That QR code is not a ParaChat device-link code."
+                }
+            },
+            onCancel = { scanning = false },
+            onError = { message ->
+                scanning = false
+                scanError = message
+            }
+        )
+        return
+    }
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -567,6 +623,14 @@ private fun CreateOrLinkScreen(
                 label = { Text("Link key (64 hex)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { cameraPermission.launch(Manifest.permission.CAMERA) }) {
+                Text("Scan QR code")
+            }
+            if (scanError != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(scanError ?: "", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             Spacer(Modifier.height(8.dp))
         }
         OutlinedTextField(
@@ -612,6 +676,134 @@ private fun CreateOrLinkScreen(
         if (pin != confirm && confirm.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text("PINs do not match.", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Parse a scanned/pasted link QR payload: full URI or a bare PCL1- code. */
+private fun parseLinkQr(text: String): Pair<String, String>? {
+    val trimmed = text.trim()
+    if (trimmed.startsWith("PCL1-")) return trimmed to ""
+    val query = trimmed.removePrefix("parachat://link/v1?")
+    if (query == trimmed) return null
+    var code: String? = null
+    var key = ""
+    for (pair in query.split('&')) {
+        val parts = pair.split('=', limit = 2)
+        if (parts.size == 2) {
+            when (parts[0]) {
+                "code" -> code = parts[1]
+                "key" -> key = parts[1]
+            }
+        }
+    }
+    val resolvedCode = code ?: return null
+    return resolvedCode to key
+}
+
+private fun qrBitmap(text: String, size: Int = 640): Bitmap? = try {
+    val hints = mapOf(
+        EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+        EncodeHintType.MARGIN to 1
+    )
+    val matrix = MultiFormatWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    for (y in 0 until size) {
+        for (x in 0 until size) {
+            bitmap.setPixel(x, y, if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+        }
+    }
+    bitmap
+} catch (e: Exception) {
+    null
+}
+
+@Composable
+private fun QrScannerScreen(
+    onResult: (String) -> Unit,
+    onCancel: () -> Unit,
+    onError: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = context as ComponentActivity
+    val previewView = remember {
+        PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+    }
+    val executor = remember { Executors.newSingleThreadExecutor() }
+    val scanner = remember {
+        BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        )
+    }
+    var handled by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            scanner.close()
+            executor.shutdown()
+        }
+    }
+    LaunchedEffect(Unit) {
+        try {
+            val provider = suspendCancellableCoroutine { cont ->
+                ProcessCameraProvider.getInstance(context).addListener({
+                    try {
+                        cont.resume(ProcessCameraProvider.getInstance(context).get())
+                    } catch (e: Exception) {
+                        cont.resumeWithException(e)
+                    }
+                }, ContextCompat.getMainExecutor(context))
+            }
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+            analysis.setAnalyzer(executor) { imageProxy ->
+                if (handled) {
+                    imageProxy.close()
+                    return@setAnalyzer
+                }
+                val mediaImage = imageProxy.image
+                if (mediaImage == null) {
+                    imageProxy.close()
+                    return@setAnalyzer
+                }
+                val input = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                scanner.process(input)
+                    .addOnSuccessListener { barcodes ->
+                        val raw = barcodes.firstOrNull()?.rawValue
+                        if (raw != null && !handled) {
+                            handled = true
+                            provider.unbindAll()
+                            onResult(raw)
+                        }
+                    }
+                    .addOnCompleteListener { imageProxy.close() }
+            }
+            provider.unbindAll()
+            provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+        } catch (e: Exception) {
+            onError("Camera unavailable: ${e.message}")
+        }
+    }
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f))
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                "Point at a ParaChat device-link QR code",
+                color = androidx.compose.ui.graphics.Color.White,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = onCancel) { Text("Cancel") }
         }
     }
 }
@@ -1078,6 +1270,25 @@ private fun IdentityScreen(
             Spacer(Modifier.height(8.dp))
             SecretBox("2 · Link key", linkKey ?: "", onCopy = { onCopy(linkKey ?: "") })
             Spacer(Modifier.height(8.dp))
+            val linkUri = "parachat://link/v1?code=$linkCode&key=$linkKey"
+            val qr = remember(linkCode, linkKey) { qrBitmap(linkUri) }
+            if (qr != null) {
+                Text("Scan with ParaChat mobile (Link a device → Scan QR code):", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(6.dp))
+                Image(
+                    bitmap = qr.asImageBitmap(),
+                    contentDescription = "Device link QR code",
+                    modifier = Modifier.size(220.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+            } else {
+                Text(
+                    "This link is too large for a single QR code — copy the code and key as text instead.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             Button(onClick = { linkCode = null; linkKey = null }) {
                 Text("Done — clear code and key from screen")
             }

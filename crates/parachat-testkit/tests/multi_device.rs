@@ -229,6 +229,36 @@ async fn linked_device_receives_sends_and_syncs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_via_link_uri() {
+    let relay = TestRelay::start().await.expect("relay");
+    let dir = client_dir().expect("client dir");
+    let alice = node(&relay, dir.path(), "alice").await.expect("alice");
+    let alice_id = account(&alice);
+
+    let exported = app::export_device_link(&alice).expect("export");
+    let uri = app::device_link_uri(&exported.code, &exported.key);
+    assert!(uri.starts_with("parachat://link/v1?code=PCL1-"));
+    assert_eq!(
+        app::parse_device_link_uri(&uri),
+        Some((exported.code.clone(), exported.key.clone()))
+    );
+
+    // Import with the URI as the code and no separate key argument.
+    let linked = app::import_device_link(
+        dir.path(),
+        "alice-qr",
+        &uri,
+        "",
+        &relay.url,
+        PASSPHRASE.as_bytes().to_vec(),
+    )
+    .await
+    .expect("import via QR URI");
+    assert_eq!(linked.state.account, alice_id);
+    assert_ne!(linked.state.device_id, alice.state.device_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_is_account_wide_across_devices() {
     let mut config = example_config();
     config.limits.standard.max_upload_bytes = 4096;

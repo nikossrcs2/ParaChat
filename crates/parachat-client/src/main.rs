@@ -115,8 +115,11 @@ enum DeviceCommand {
         code: Option<String>,
         #[arg(long)]
         code_file: Option<PathBuf>,
-        /// 64 hex character one-time link key.
+        /// Image file containing a parachat://link/v1 QR code.
         #[arg(long)]
+        qr_image: Option<PathBuf>,
+        /// 64 hex character one-time link key (not needed for QR URIs).
+        #[arg(long, default_value = "")]
         key: String,
         #[arg(long)]
         server: Option<String>,
@@ -558,21 +561,35 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                      The new device gets its own mailbox/credential and your verified \
                      contacts; it does not overwrite the recovery backup."
                 );
+                let uri = app::device_link_uri(&exported.code, &exported.key);
+                match parachat_client::qr::print_qr(&uri) {
+                    Ok(()) => println!("Scan this QR with the mobile app (Link a device → Scan QR), or paste the URI above."),
+                    Err(err) => eprintln!("(link is too large for a single QR code: {err:#}; use the code + key text)"),
+                }
             }
             DeviceCommand::Import {
                 code,
                 code_file,
+                qr_image,
                 key,
                 server,
             } => {
-                let code = match (code, code_file) {
-                    (Some(code), None) => code.clone(),
-                    (None, Some(path)) => std::fs::read_to_string(path)
-                        .with_context(|| format!("read link code file {}", path.display()))?,
-                    (Some(_), Some(_)) => {
-                        bail!("pass only one of --code or --code-file")
-                    }
-                    (None, None) => bail!("pass --code or --code-file with the PCL1 link code"),
+                let provided = [code.is_some(), code_file.is_some(), qr_image.is_some()]
+                    .iter()
+                    .filter(|present| **present)
+                    .count();
+                if provided != 1 {
+                    bail!("pass exactly one of --code, --code-file or --qr-image");
+                }
+                let code = if let Some(code) = code {
+                    code.clone()
+                } else if let Some(path) = code_file {
+                    std::fs::read_to_string(path)
+                        .with_context(|| format!("read link code file {}", path.display()))?
+                } else if let Some(path) = qr_image {
+                    parachat_client::qr::decode_qr_image(path)?
+                } else {
+                    unreachable!("exactly one import source checked above")
                 };
                 let server = server.clone().unwrap_or_else(paths::default_relay);
                 let pin = passphrase(true).context("read new PIN")?;

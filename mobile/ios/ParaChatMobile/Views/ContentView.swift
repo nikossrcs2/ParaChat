@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import AVFoundation
+import CoreImage
 
 struct ContentView: View {
     @EnvironmentObject var model: MobileModel
@@ -59,6 +61,112 @@ struct AppMark: View {
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
             .accessibilityLabel("ParaChat")
+    }
+}
+
+/// Render a QR code image for a link URI, or nil if it does not fit.
+func qrImage(for text: String) -> UIImage? {
+    guard let data = text.data(using: .utf8),
+          let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(data, forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let ciImage = filter.outputImage else { return nil }
+    let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+    let size = scaled.extent.size
+    let renderer = UIGraphicsImageRenderer(size: size)
+    return renderer.image { _ in
+        if let ctx = UIGraphicsGetCurrentContext() {
+            ctx.interpolationQuality = .none
+        }
+        UIImage(ciImage: scaled).draw(in: CGRect(origin: .zero, size: size))
+    }
+}
+
+/// Parse a scanned link QR payload: full URI or a bare PCL1- code.
+func parseLinkQr(_ raw: String) -> (code: String, key: String)? {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasPrefix("PCL1-") { return (text, "") }
+    guard let query = text.split(separator: "?", maxSplits: 1).last,
+          text.hasPrefix("parachat://link/v1?") else { return nil }
+    var code: String?
+    var key = ""
+    for pair in query.split(separator: "&") {
+        let parts = pair.split(separator: "=", maxSplits: 1)
+        guard parts.count == 2 else { continue }
+        if parts[0] == "code" { code = String(parts[1]) }
+        if parts[0] == "key" { key = String(parts[1]) }
+    }
+    guard let code else { return nil }
+    return (code, key)
+}
+
+struct QRScannerView: UIViewRepresentable {
+    var onResult: (String) -> Void
+
+    func makeUIView(context: Context) -> ScannerUIView {
+        let view = ScannerUIView()
+        view.onResult = onResult
+        return view
+    }
+
+    func updateUIView(_ uiView: ScannerUIView, context: Context) {
+        uiView.onResult = onResult
+    }
+}
+
+final class ScannerUIView: UIView, AVCaptureMetadataOutputObjectsDelegate {
+    var onResult: ((String) -> Void)?
+    private let session = AVCaptureSession()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var didResult = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else { return }
+        session.addInput(input)
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else { return }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+        output.metadataObjectTypes = [.qr]
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        self.previewLayer = layer
+        self.layer.addSublayer(layer)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.session.startRunning()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        previewLayer?.frame = bounds
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput objects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard !didResult,
+              let object = objects.first as? AVMetadataMachineReadableCodeObject,
+              let raw = object.stringValue else { return }
+        didResult = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.session.stopRunning()
+        }
+        onResult?(raw)
     }
 }
 
@@ -198,6 +306,8 @@ struct CreateLinkView: View {
     @State private var key = ""
     @State private var pin = ""
     @State private var confirm = ""
+    @State private var scanning = false
+    @State private var scanError: String?
 
     var body: some View {
         ScrollView {
@@ -228,6 +338,23 @@ struct CreateLinkView: View {
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                    Button("Scan QR code") {
+                        Task {
+                            let granted = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                                AVCaptureDevice.requestAccess(for: .video) { granted in
+                                    cont.resume(returning: granted)
+                                }
+                            }
+                            if granted {
+                                scanning = true
+                            } else {
+                                scanError = "Camera permission denied. Paste the link code instead."
+                            }
+                        }
+                    }
+                    if let scanError {
+                        Text(scanError).font(.footnote).foregroundColor(.red)
+                    }
                 }
                 TextField("Relay URL", text: $server)
                     .textFieldStyle(.roundedBorder)
@@ -249,7 +376,7 @@ struct CreateLinkView: View {
                 }
                 let ready = !model.busy && pin.count >= MobileModel.minPinLength && pin == confirm
                     && !server.isEmpty && !model.profileName.trimmingCharacters(in: .whitespaces).isEmpty
-                    && (!linking || (!code.isEmpty && !key.isEmpty))
+                    && (!linking || (!code.isEmpty && (!key.isEmpty || code.contains("key="))))
                 Button {
                     Task {
                         let profile = model.profileName.trimmingCharacters(in: .whitespaces)
@@ -273,6 +400,19 @@ struct CreateLinkView: View {
                 .disabled(!ready)
             }
             .padding(24)
+        }
+        .sheet(isPresented: $scanning) {
+            QRScannerView { raw in
+                scanning = false
+                if let parsed = parseLinkQr(raw) {
+                    code = parsed.code
+                    if !parsed.key.isEmpty { key = parsed.key }
+                    scanError = nil
+                } else {
+                    scanError = "That QR code is not a ParaChat device-link code."
+                }
+            }
+            .ignoresSafeArea()
         }
     }
 }
@@ -675,7 +815,21 @@ struct IdentityView: View {
                             .foregroundColor(.red)
                         SecretBox(label: "1 · Link code", value: linkCode)
                         SecretBox(label: "2 · Link key", value: linkKey)
-                        Button("Done — clear code and key from screen") {
+                        let uri = "parachat://link/v1?code=\(linkCode)&key=\(linkKey)"
+                        if let image = qrImage(for: uri) {
+                            Text("Scan with ParaChat mobile (Link a device → Scan QR code):")
+                                .font(.footnote)
+                            Image(uiImage: image)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 220, height: 220)
+                        } else {
+                            Text("This link is too large for a single QR code — copy the code and key as text instead.")
+                                .font(.footnote)
+                                .foregroundColor(.red)
+                        }
+                        Button("Done - clear code and key from screen") {
                             self.linkCode = nil
                             self.linkKey = nil
                         }

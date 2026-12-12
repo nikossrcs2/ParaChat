@@ -244,6 +244,29 @@ pub struct ExportedDeviceLink {
 
 const LINK_AAD: &[u8] = b"ParaChat-device-link-v1";
 const LINK_PREFIX: &str = "PCL1-";
+const LINK_URI_PREFIX: &str = "parachat://link/v1?";
+
+/// QR/paste form of an exported link: code and key in one URI. Both values
+/// are hex (plus the `PCL1-` prefix), so no percent-escaping is needed.
+pub fn device_link_uri(code: &str, key: &str) -> String {
+    format!("{LINK_URI_PREFIX}code={code}&key={key}")
+}
+
+/// Parse a `parachat://link/v1?code=…&key=…` URI into (code, key).
+pub fn parse_device_link_uri(text: &str) -> Option<(String, String)> {
+    let query = text.trim().strip_prefix(LINK_URI_PREFIX)?;
+    let (mut code, mut key) = (None, None);
+    for pair in query.split('&') {
+        if let Some((name, value)) = pair.split_once('=') {
+            match name {
+                "code" => code = Some(value.to_string()),
+                "key" => key = Some(value.to_string()),
+                _ => {}
+            }
+        }
+    }
+    Some((code?, key.unwrap_or_default()))
+}
 
 /// Create a one-time link code for another device/profile of this account.
 /// The linked device gets fresh device keys, its own mailbox and its own
@@ -324,13 +347,31 @@ pub async fn import_device_link(
     if crate::state::state_path(data_dir, profile)?.exists() {
         bail!("profile '{profile}' already exists; choose another profile name");
     }
-    let code = code.trim();
-    if code.starts_with("MSK-") {
+    let code_text = code.trim();
+    if code_text.starts_with("MSK-") {
         bail!(
             "that is an old plaintext multi-session key; generate a new PCL1 device link code \
              from an existing device instead (the old format was never registered with the relay)"
         );
     }
+    // QR/paste form: a parachat://link/v1 URI carries both halves; an
+    // explicit key argument still works for the bare PCL1- form.
+    let (code_owned, key_owned, code, link_key_hex) =
+        if let Some((uri_code, uri_key)) = parse_device_link_uri(code_text) {
+            (uri_code, uri_key, "", "")
+        } else {
+            (String::new(), String::new(), code_text, link_key_hex)
+        };
+    let code = if code.is_empty() {
+        code_owned.as_str()
+    } else {
+        code
+    };
+    let link_key_hex = if link_key_hex.trim().is_empty() {
+        key_owned.as_str()
+    } else {
+        link_key_hex
+    };
     let blob_hex = code
         .strip_prefix(LINK_PREFIX)
         .context("device link code must start with PCL1-")?;

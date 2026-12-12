@@ -135,6 +135,8 @@ pub struct ParaChatApp {
     verify_uid: String,
     verify_code: String,
     qr_uri: Option<String>,
+    qr_title: String,
+    qr_hint: String,
 
     group_name: String,
     group_members: String,
@@ -212,6 +214,8 @@ impl ParaChatApp {
             verify_uid: String::new(),
             verify_code: String::new(),
             qr_uri: None,
+            qr_title: "QR code".into(),
+            qr_hint: "Display/import only — there is no camera access.".into(),
             group_name: String::new(),
             group_members: String::new(),
             group_member_uid: String::new(),
@@ -460,10 +464,15 @@ impl ParaChatApp {
                 self.error = Some("passphrases do not match".into());
                 return;
             }
-            if self.multisession_uid.trim().is_empty()
-                || self.multisession_master_key.trim().is_empty()
-            {
-                self.error = Some("device link code and link key are required".into());
+            let link_code = self.multisession_uid.trim();
+            let link_has_key =
+                !self.multisession_master_key.trim().is_empty() || link_code.contains("key=");
+            if link_code.is_empty() || !link_has_key {
+                self.error = Some(
+                    "device link code and link key are required (or paste a \
+                     parachat://link/v1 QR URI containing both)"
+                        .into(),
+                );
                 return;
             }
             if self.server.trim().is_empty() {
@@ -859,7 +868,7 @@ impl ParaChatApp {
                             ui.add(
                                 TextEdit::singleline(&mut self.multisession_uid)
                                     .desired_width(420.0)
-                                    .hint_text("PCL1-… code from an existing device (paste)"),
+                                    .hint_text("PCL1-… code or parachat://link/v1 QR URI"),
                             );
                             ui.end_row();
 
@@ -904,8 +913,9 @@ impl ParaChatApp {
                 let confirm_ready = self.passphrase == self.passphrase_confirm;
                 let restore_ready =
                     !self.restore_uid.trim().is_empty() && !self.restore_key.trim().is_empty();
-                let multisession_ready =
-                    !self.multisession_uid.trim().is_empty() && !self.multisession_master_key.trim().is_empty();
+                let multisession_ready = !self.multisession_uid.trim().is_empty()
+                    && (!self.multisession_master_key.trim().is_empty()
+                        || self.multisession_uid.contains("key="));
                 let ready = !self.busy
                     && self.passphrase.len() >= 8
                     && if self.create_mode {
@@ -1092,6 +1102,8 @@ impl ParaChatApp {
                         });
                     }
                     if ui.button("Show QR").clicked() {
+                        self.qr_title = "Verification QR".into();
+                        self.qr_hint = "Display/import only — there is no camera access.".into();
                         self.qr_uri = Some(verify_uri(contact));
                     }
                 });
@@ -1359,6 +1371,8 @@ impl ParaChatApp {
                     });
                 }
                 if ui.button("Verify QR").clicked() {
+                    self.qr_title = "Verification QR".into();
+                    self.qr_hint = "Display/import only — there is no camera access.".into();
                     self.qr_uri = Some(verify_uri(contact));
                 }
                 if !contact.verified && ui.button("Verify").clicked() {
@@ -1718,10 +1732,20 @@ impl ParaChatApp {
                         .hint_text("one-time link key"),
                 );
                 ui.add_space(4.0);
-                if ui.button("Done — clear code and key from screen").clicked() {
-                    self.link_code = None;
-                    self.link_key = None;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Show link QR").clicked() {
+                        self.qr_title = "Device link QR".into();
+                        self.qr_hint =
+                            "Scan with ParaChat mobile (Link a device → Scan QR code), or \
+                             paste the URI into the link-code field on another device."
+                                .into();
+                        self.qr_uri = Some(parachat_client::app::device_link_uri(&code, &key));
+                    }
+                    if ui.button("Done - clear code and key from screen").clicked() {
+                        self.link_code = None;
+                        self.link_key = None;
+                    }
+                });
             } else {
                 ui.label(
                     RichText::new(
@@ -2006,13 +2030,15 @@ impl ParaChatApp {
         let Some(uri) = self.qr_uri.clone() else {
             return;
         };
+        let title = self.qr_title.clone();
+        let hint = self.qr_hint.clone();
         let mut open = true;
-        egui::Window::new("Verification QR")
+        egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.label("Display/import only — there is no camera access.");
+                ui.label(hint);
                 match qr_blocks(&uri) {
                     Ok(blocks) => {
                         ScrollArea::both().max_height(430.0).show(ui, |ui| {
@@ -2020,7 +2046,13 @@ impl ParaChatApp {
                         });
                     }
                     Err(err) => {
-                        ui.colored_label(bad(ui), format!("Could not render QR: {err}"));
+                        ui.colored_label(
+                            bad(ui),
+                            format!(
+                                "Could not render QR ({err}). The link is too large for a \
+                                 single QR code — copy the code and key as text instead."
+                            ),
+                        );
                     }
                 }
                 ui.label(RichText::new(&uri).small().monospace());
@@ -2191,6 +2223,9 @@ impl ParaChatApp {
                                 .hint_text("32 hex character UID"),
                         );
                         if ui.button("Show my UID QR").clicked() {
+                            self.qr_title = "Account QR".into();
+                            self.qr_hint =
+                                "Display/import only — there is no camera access.".into();
                             self.qr_uri = Some(format!(
                                 "parachat://account/v1?uid={}",
                                 snapshot.account.to_hex()
